@@ -1,0 +1,32 @@
+[package]
+name = "flp-treasury"
+version = "0.1.0"
+description = "FLP treasury: harvest, split, merkle dividends"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "flp_treasury"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+# Local-only switch: lets a test build point `cp_amm_program` at a mock. Never enabled
+# for a deployable build, so the canonical-AMM check stays in production.
+dev-amm = []
+
+[dependencies]
+anchor-lang = "0.31.0"
+anchor-spl = { version = "0.31.0", features = ["token", "token_2022"] }
+spl-token-2022 = { version = "7.0", features = ["no-entrypoint"] }
+solana-keccak-hasher = "2.0"
+meteora-damm-rust-sdk = "0.1"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
