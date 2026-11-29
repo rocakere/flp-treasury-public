@@ -1683,8 +1683,8 @@ pub const SOL_BUFFER_SEED: &[u8] = b"sol_buffer";
 pub const STATS_SEED: &[u8] = b"stats";
 /// 20 SOL floor for a dividend round — set deliberately low so the feature actually fires.
 pub const DIVIDEND_THRESHOLD_LAMPORTS: u64 = 20 * 1_000_000_000;
-/// Hard cap on FAIR ever added to pools: 500,000,000 (half of supply), and the 450M
-/// depth reserve counts against it.
+/// Hard cap on FAIR ever added to pools: 500,000,000 (half of supply), counted across
+/// every top-up in `config.fair_added_to_pools`.
 pub const FAIR_ADD_CAP_TOKENS: u64 = 500_000_000; // 500M FAIR, converted with the mint's decimals
 /// 20 SOL is also the top-up floor: below it a new position would not move the book.
 pub const LIQ_TOPUP_THRESHOLD_LAMPORTS: u64 = 20 * 1_000_000_000;
