@@ -217,6 +217,10 @@ pub mod flp_treasury {
         config.ops_dest = ops_dest;
         config.dbc_config = Pubkey::default();
         config.dbc_pool = Pubkey::default();
+        // Defaults are the mainnet 20 SOL floors; the distributor lowers them on Devnet
+        // via the two setter instructions right after init.
+        config.liq_topup_threshold = LIQ_TOPUP_THRESHOLD_LAMPORTS;
+        config.dividend_threshold = DIVIDEND_THRESHOLD_LAMPORTS;
         Ok(())
     }
 
@@ -280,7 +284,7 @@ pub mod flp_treasury {
         // The threshold is a floor, not a schedule: nobody can post a round early just to
         // grab the snapshot.
         require!(
-            vault_lamports >= DIVIDEND_THRESHOLD_LAMPORTS,
+            vault_lamports >= config.dividend_threshold,
             FlpError::BelowDividendThreshold
         );
 
@@ -518,7 +522,11 @@ pub mod flp_treasury {
             .ok_or(FlpError::MathOverflow)?;
 
         let sol_signer: &[&[u8]] = &[SOL_BUFFER_SEED, &[ctx.bumps.sol_buffer]];
-        let creator_dest = if ctx.accounts.token_config.tax_dest == 1 {
+        let creator_dest = if let Some(fr) = &ctx.accounts.fee_route {
+            let fd = ctx.accounts.fee_dest.as_ref().ok_or(FlpError::BadConfig)?;
+            require_keys_eq!(fd.key(), fr.dest, FlpError::BadConfig);
+            fd.to_account_info()
+        } else if ctx.accounts.token_config.tax_dest == 1 {
             ctx.accounts.liq_vault.to_account_info()
         } else {
             ctx.accounts.creator_wallet.to_account_info()
@@ -596,9 +604,21 @@ pub mod flp_treasury {
             )?;
             ctx.accounts.pair_ata.reload()?;
         }
+        // 0b. Drain the liquidity vault's SOL into sol_buffer (decision 1A). `liq_vault` is a
+        //     program-owned lamport vault, so the program debits it directly and credits the
+        //     fixed `sol_buffer` account. There is no standalone drain instruction and no
+        //     caller-chosen destination; the rent floor is kept so the vault stays alive.
+        {
+            let liq = ctx.accounts.liq_vault.to_account_info();
+            let drain = liq.lamports().saturating_sub(RENT_MIN_LAMPORTS);
+            if drain > 0 {
+                **liq.try_borrow_mut_lamports()? -= drain;
+                **ctx.accounts.sol_buffer.to_account_info().try_borrow_mut_lamports()? += drain;
+            }
+        }
         let vault_lamports = ctx.accounts.sol_buffer.to_account_info().lamports();
         require!(
-            vault_lamports >= LIQ_TOPUP_THRESHOLD_LAMPORTS + sol_amount,
+            vault_lamports >= ctx.accounts.config.liq_topup_threshold + sol_amount,
             FlpError::BelowTopupThreshold
         );
         // Half of the slice is spent buying FAIR, half is kept as SOL, so the top-up lands
@@ -1313,7 +1333,13 @@ pub mod flp_treasury {
         let sol_signer: &[&[u8]] = &[SOL_BUFFER_SEED, &[ctx.bumps.sol_buffer]];
         // `tax_dest = 1` lets a public-good project waive its 85% into the FAIR liquidity
         // vault instead of its own wallet; the amount and every other leg stay identical.
-        let creator_dest = if ctx.accounts.token_config.tax_dest == 1 {
+        // A one-shot `fee_route` (decision 2) overrides both: 85% goes to the creator's own
+        // program-owned account. The platform no longer controls those funds afterwards.
+        let creator_dest = if let Some(fr) = &ctx.accounts.fee_route {
+            let fd = ctx.accounts.fee_dest.as_ref().ok_or(FlpError::BadConfig)?;
+            require_keys_eq!(fd.key(), fr.dest, FlpError::BadConfig);
+            fd.to_account_info()
+        } else if ctx.accounts.token_config.tax_dest == 1 {
             ctx.accounts.liq_vault.to_account_info()
         } else {
             ctx.accounts.creator_wallet.to_account_info()
@@ -1571,6 +1597,79 @@ pub mod flp_treasury {
             .ok_or(FlpError::MathOverflow)?;
         Ok(())
     }
+
+    /// Distributor-only: adjust the liquidity top-up threshold in lamports (decision 3).
+    /// Devnet lowers it so the add-liquidity path can actually fire on test water.
+    pub fn set_liq_topup_threshold(ctx: Context<SetThreshold>, threshold: u64) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.distributor.key(),
+            ctx.accounts.config.distributor,
+            FlpError::Unauthorized
+        );
+        require!(threshold > 0, FlpError::BadConfig);
+        ctx.accounts.config.liq_topup_threshold = threshold;
+        Ok(())
+    }
+
+    /// Distributor-only: adjust the dividend round threshold in lamports (decision 4).
+    pub fn set_dividend_threshold(ctx: Context<SetThreshold>, threshold: u64) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.distributor.key(),
+            ctx.accounts.config.distributor,
+            FlpError::Unauthorized
+        );
+        require!(threshold > 0, FlpError::BadConfig);
+        ctx.accounts.config.dividend_threshold = threshold;
+        Ok(())
+    }
+
+    /// Creator-only, one-shot: route this token's 85% creator leg to a program-owned account
+    /// (decision 2). The `init` makes it irreversible — a second call fails because the
+    /// FeeRoute PDA already exists. `dest` must be owned by a program (not a plain system
+    /// wallet) and rent-funded, so the funds land in an account the creator's program controls.
+    /// Once set, the platform no longer holds or redirects those funds.
+    pub fn set_token_fee_route(ctx: Context<SetTokenFeeRoute>, dest: Pubkey) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.creator.key(),
+            ctx.accounts.token_config.creator,
+            FlpError::Unauthorized
+        );
+        require!(dest != Pubkey::default(), FlpError::BadConfig);
+        require!(
+            ctx.accounts.dest.owner != &anchor_lang::system_program::ID,
+            FlpError::BadConfig
+        );
+        require!(ctx.accounts.dest.lamports() >= RENT_MIN_LAMPORTS, FlpError::BadConfig);
+        let fr = &mut ctx.accounts.fee_route;
+        fr.mint = ctx.accounts.token_config.mint;
+        fr.dest = dest;
+        fr.bump = ctx.bumps.fee_route;
+        Ok(())
+    }
+
+    /// Treasury rotation (decision 10/12): the CURRENT holder of a receiving wallet may hand
+    /// it over to a new address (cold wallet -> multisig). kind 0 = ops_dest, kind 1 =
+    /// distributor. Only the current holder signs, so custody can never be seized by a third
+    /// party. Amounts, the 4/3/2/1 and 85/10/5 ratios, the 5% dev allocation
+    /// (`dev_beneficiary` stays immutable per decision 3) and the vesting curve are never
+    /// touched — only the receiving wallet address rotates. Repeatable, no timelock (6A).
+    pub fn set_treasury(ctx: Context<SetTreasury>, kind: u8, new_dest: Pubkey) -> Result<()> {
+        require!(new_dest != Pubkey::default(), FlpError::BadConfig);
+        let holder = ctx.accounts.current_holder.key();
+        let cfg = &mut ctx.accounts.config;
+        match kind {
+            0 => {
+                require_keys_eq!(holder, cfg.ops_dest, FlpError::Unauthorized);
+                cfg.ops_dest = new_dest;
+            }
+            1 => {
+                require_keys_eq!(holder, cfg.distributor, FlpError::Unauthorized);
+                cfg.distributor = new_dest;
+            }
+            _ => return Err(FlpError::BadConfig.into()),
+        }
+        Ok(())
+    }
 }
 
 
@@ -1610,6 +1709,9 @@ pub const BUYBACK_BUFFER_SEED: &[u8] = b"buyback_buffer";
 pub const BUYBACK_SEED: &[u8] = b"buyback";
 /// Owner PDA of the 5% liquidity bucket ATA: seeds ["liq", mint].
 pub const LIQ_SEED: &[u8] = b"liq";
+/// Per-token one-shot fee route PDA: seeds ["fee_route", mint]. Holds the creator-chosen
+/// program-owned destination of the 85% leg (decision 2).
+pub const FEE_ROUTE_SEED: &[u8] = b"fee_route";
 /// The only DBC / DAMM program this treasury will ever call. Hard-coded so a hostile
 /// `initialize_config` cannot point the treasury at a fake AMM.
 pub const CP_AMM_PROGRAM_ID: Pubkey =
@@ -1697,6 +1799,23 @@ pub struct Config {
     pub dbc_config: Pubkey,
     /// The DBC pool (bonding curve) of the mother coin. Same one-shot lock as `dbc_config`.
     pub dbc_pool: Pubkey,
+    /// Minimum `sol_buffer` balance (lamports) before `auto_add_liquidity` may fire.
+    /// Parameterised (decision 3): Devnet runs a small threshold, mainnet sets 20 SOL.
+    /// Adjustable by the distributor via `set_liq_topup_threshold`.
+    pub liq_topup_threshold: u64,
+    /// Minimum `dividend_vault` balance (lamports) before a dividend round may be posted.
+    /// Parameterised (decision 4): adjustable via `set_dividend_threshold`.
+    pub dividend_threshold: u64,
+}
+
+/// One-shot, creator-set destination of a token's 85% fee leg (decision 2). Created by
+/// `set_token_fee_route`; the `init` makes it permanent. `dest` is a program-owned account.
+#[account]
+#[derive(InitSpace)]
+pub struct FeeRoute {
+    pub mint: Pubkey,
+    pub dest: Pubkey,
+    pub bump: u8,
 }
 
 /// Cliff before any dev token unlocks: 180 days.
@@ -2000,6 +2119,13 @@ pub struct ClaimTokenCurveFee<'info> {
     pub system_program: Program<'info, System>,
     #[account(mut)]
     pub payer: Signer<'info>,
+    /// Optional one-shot fee route (decision 2): when present, the 85% leg goes to
+    /// `fee_route.dest` instead of the creator wallet / liquidity vault.
+    #[account(seeds = [FEE_ROUTE_SEED, token_mint.key().as_ref()], bump)]
+    pub fee_route: Option<Account<'info, FeeRoute>>,
+    /// CHECK: must equal `fee_route.dest` when `fee_route` is present; checked in handler.
+    #[account(mut)]
+    pub fee_dest: Option<UncheckedAccount<'info>>,
 }
 
 #[derive(Accounts)]
@@ -2061,6 +2187,13 @@ pub struct ClaimTokenPoolFee<'info> {
     pub system_program: Program<'info, System>,
     #[account(mut)]
     pub payer: Signer<'info>,
+    /// Optional one-shot fee route (decision 2): when present, the 85% leg goes to
+    /// `fee_route.dest` instead of the creator wallet / liquidity vault.
+    #[account(seeds = [FEE_ROUTE_SEED, token_mint.key().as_ref()], bump)]
+    pub fee_route: Option<Account<'info, FeeRoute>>,
+    /// CHECK: must equal `fee_route.dest` when `fee_route` is present; checked in handler.
+    #[account(mut)]
+    pub fee_dest: Option<UncheckedAccount<'info>>,
 }
 
 #[derive(Accounts)]
@@ -2258,6 +2391,45 @@ pub struct WithdrawOps<'info> {
     /// CHECK: must equal `config.ops_dest`; enforced in the handler.
     #[account(mut)]
     pub ops_dest: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct SetThreshold<'info> {
+    #[account(mut, seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
+    /// Must equal `config.distributor`; checked in the handler.
+    pub distributor: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct SetTokenFeeRoute<'info> {
+    #[account(mut)]
+    pub creator: Signer<'info>,
+    #[account(
+        seeds = [TOKEN_CFG_SEED, token_config.mint.as_ref()],
+        bump = token_config.bump
+    )]
+    pub token_config: Account<'info, TokenConfig>,
+    #[account(
+        init,
+        payer = creator,
+        space = 8 + FeeRoute::INIT_SPACE,
+        seeds = [FEE_ROUTE_SEED, token_config.mint.as_ref()],
+        bump
+    )]
+    pub fee_route: Account<'info, FeeRoute>,
+    /// CHECK: owner != system program and rent-funded; validated in the handler.
+    pub dest: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SetTreasury<'info> {
+    #[account(mut, seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
+    /// Must equal the current ops_dest (kind 0) or distributor (kind 1); checked in handler.
+    #[account(mut)]
+    pub current_holder: Signer<'info>,
 }
 
 
