@@ -104,9 +104,38 @@ pub mod flp_treasury {
         require_keys_eq!(cp_amm_program, CP_AMM_PROGRAM_ID, FlpError::BadConfig);
 
         let payer_key = ctx.accounts.payer.key();
-        // One-shot setup with immutable results: only the deployer may run it, otherwise a
-        // front-runner initialises the config with his own distributor/dev/ops addresses.
-        require_keys_eq!(payer_key, CONFIG_INIT_AUTHORITY, FlpError::Unauthorized);
+        // One-shot setup with immutable results: only the program's current upgrade authority
+        // may run it. Reading it from ProgramData (instead of a hard-coded constant) means the
+        // exact same bytecode deploys to Devnet and Mainnet — mainnet just deploys under the
+        // Ledger upgrade authority and inits with it, no code change and one verify covers both.
+        let (pd_key, _) = Pubkey::find_program_address(
+            &[crate::ID.as_ref()],
+            &anchor_lang::solana_program::bpf_loader_upgradeable::ID,
+        );
+        require_keys_eq!(ctx.accounts.program_data.key(), pd_key, FlpError::Unauthorized);
+        let pd_data = ctx.accounts.program_data.try_borrow_data()?;
+        // ProgramData layout: u32 account_type | u64 slot | u8 option_tag | Pubkey authority(13..45)
+        require!(pd_data.len() >= 13, FlpError::Unauthorized);
+        let tag = pd_data[12];
+        if tag == 1 {
+            // 有升级权限（Devnet/主网）：只允许升级权限本人 init，防陌生人抢跑配错参数
+            require!(pd_data.len() >= 45, FlpError::Unauthorized);
+            let upgrade_authority = Pubkey::new_from_array(
+                pd_data[13..45].try_into().map_err(|_| error!(FlpError::Unauthorized))?,
+            );
+            // 全零 default（本地预加载的 None 占位）永远无法签名，视同无升级权限
+            if upgrade_authority != Pubkey::default() {
+                require_keys_eq!(payer_key, upgrade_authority, FlpError::Unauthorized);
+            }
+        }
+        // tag==0（authority=None：本地测试预加载/不可升级）：退化为 config PDA 单次 init 门
+        require!(tag == 0 || tag == 1, FlpError::Unauthorized);
+        // Fool-proof the one irreversible number: the dev allocation must be exactly 5% of the
+        // mint's live supply (supply / 20), so a mis-scaled mainnet init can never land.
+        require!(
+            dev_vest_total == ctx.accounts.fair_mint_acc.supply / 20,
+            FlpError::BadConfig
+        );
         // The three vaults are plain lamport accounts owned by this program — create them
         // here so they exist from day one.
         for (info, seeds) in [
@@ -273,6 +302,9 @@ pub mod flp_treasury {
     pub fn post_dividend_root(ctx: Context<PostDividendRoot>, root: [u8; 32], amount: u64) -> Result<()> {
         let config = &mut ctx.accounts.config;
         require!(amount > 0, FlpError::NothingToSplit);
+        // A3: a single round is bounded to 20–200 SOL on mainnet — the adjustable floor
+        // (`dividend_threshold`, checked below) and this hard 200 SOL ceiling.
+        require!(amount <= DIVIDEND_MAX_LAMPORTS, FlpError::BadConfig);
 
         let vault_lamports = ctx.accounts.dividend_vault.to_account_info().lamports();
         // Unclaimed shares from earlier rounds stay in the vault, so a new round must not
@@ -627,9 +659,11 @@ pub mod flp_treasury {
         let keep_part = sol_amount.checked_sub(buy_part).ok_or(FlpError::MathOverflow)?;
         require!(buy_part > 0 && keep_part > 0, FlpError::NothingToSplit);
 
-        // 5亿 FAIR hard cap on the cumulative FAIR that has gone into the pool.
+        // 5亿 FAIR hard cap on the cumulative FAIR that has gone into the pool. Once the cap
+        // is reached this instruction rejects outright; the keeper then calls `sweep_liquidity`
+        // to route the bucket's SOL to dividends and its FAIR to operations instead of buying.
         require!(
-            ctx.accounts.config.fair_added_to_pools <= cap,
+            ctx.accounts.config.fair_added_to_pools < cap,
             FlpError::CapReached
         );
 
@@ -867,6 +901,64 @@ pub mod flp_treasury {
             ],
             &[signer],
         )?;
+        Ok(())
+    }
+
+    /// Post-cap cleanup of the liquidity bucket (decision A1). Once 500M FAIR has been added
+    /// to pools, `auto_add_liquidity` rejects and the keeper calls this instead. It stops buying
+    /// FAIR and gives every remaining asset an exit — nothing stays locked in the bucket:
+    ///   * all SOL above the rent floor in `liq_vault` → `dividend_vault` (收多少转多少);
+    ///   * all FAIR in the bucket's own ATA and the config pair ATA → the operations wallet ATA.
+    /// FAIR cannot be burned (the mint authority is renounced) and cannot go to the lamport-only
+    /// dividend vault, so operations is its only movable exit. Distributor-gated; the keeper
+    /// decides when (at cap). Both vaults are program-owned, so SOL moves by direct lamport
+    /// rebalance and FAIR by signed Token-2022 transfer.
+    pub fn sweep_liquidity(ctx: Context<SweepLiquidity>) -> Result<()> {
+        let fair_decimals = ctx.accounts.fair_mint.decimals;
+        let lv_bump = [ctx.accounts.config.liq_vault_bump];
+        let cfg_bump = [ctx.bumps.config];
+        // FAIR side 1: the liquidity bucket's own ATA (authority = liq_vault).
+        if ctx.accounts.liq_pair_ata.amount > 0 {
+            token_interface::transfer_checked(
+                CpiContext::new_with_signer(
+                    ctx.accounts.fair_token_program.to_account_info(),
+                    token_interface::TransferChecked {
+                        from: ctx.accounts.liq_pair_ata.to_account_info(),
+                        mint: ctx.accounts.fair_mint.to_account_info(),
+                        to: ctx.accounts.ops_ata.to_account_info(),
+                        authority: ctx.accounts.liq_vault.to_account_info(),
+                    },
+                    &[&[LIQ_VAULT_SEED, &lv_bump]],
+                ),
+                ctx.accounts.liq_pair_ata.amount,
+                fair_decimals,
+            )?;
+        }
+        // FAIR side 2: the config-owned pair reserve (authority = config PDA).
+        if ctx.accounts.pair_ata.amount > 0 {
+            token_interface::transfer_checked(
+                CpiContext::new_with_signer(
+                    ctx.accounts.fair_token_program.to_account_info(),
+                    token_interface::TransferChecked {
+                        from: ctx.accounts.pair_ata.to_account_info(),
+                        mint: ctx.accounts.fair_mint.to_account_info(),
+                        to: ctx.accounts.ops_ata.to_account_info(),
+                        authority: ctx.accounts.config.to_account_info(),
+                    },
+                    &[&[CONFIG_SEED, &cfg_bump]],
+                ),
+                ctx.accounts.pair_ata.amount,
+                fair_decimals,
+            )?;
+        }
+        // SOL: liq_vault -> dividend_vault, keeping the bucket's rent floor alive.
+        // 必须放在所有 CPI 之后：CPI 会用运行时余额刷新 liq_vault，先改 lamports 会被冲掉导致余额不守恒。
+        let liq = ctx.accounts.liq_vault.to_account_info();
+        let drain = liq.lamports().saturating_sub(RENT_MIN_LAMPORTS);
+        if drain > 0 {
+            **liq.try_borrow_mut_lamports()? -= drain;
+            **ctx.accounts.dividend_vault.to_account_info().try_borrow_mut_lamports()? += drain;
+        }
         Ok(())
     }
 
@@ -1668,6 +1760,26 @@ pub mod flp_treasury {
         }
         Ok(())
     }
+
+    /// Create the dividend-signing authority PDA (decision A2). Distributor-only, one shot.
+    /// On Devnet this is a generated test key; on mainnet init it with the Ledger address.
+    pub fn init_dividend_auth(ctx: Context<InitDividendAuth>, authority: Pubkey) -> Result<()> {
+        require!(authority != Pubkey::default(), FlpError::BadConfig);
+        let da = &mut ctx.accounts.dividend_auth;
+        da.authority = authority;
+        da.bump = ctx.bumps.dividend_auth;
+        Ok(())
+    }
+
+    /// Rotate the dividend-signing authority (cold wallet → multisig). Only the CURRENT
+    /// authority signs, so custody can never be seized by a third party. Repeatable.
+    pub fn set_dividend_auth(ctx: Context<SetDividendAuth>, new_authority: Pubkey) -> Result<()> {
+        require!(new_authority != Pubkey::default(), FlpError::BadConfig);
+        let da = &mut ctx.accounts.dividend_auth;
+        require_keys_eq!(ctx.accounts.current_authority.key(), da.authority, FlpError::Unauthorized);
+        da.authority = new_authority;
+        Ok(())
+    }
 }
 
 
@@ -1677,12 +1789,19 @@ pub const CONFIG_SEED: &[u8] = b"config";
 pub const DIVIDEND_VAULT_SEED: &[u8] = b"dividend_vault";
 pub const OPS_VAULT_SEED: &[u8] = b"ops_vault";
 pub const LIQ_VAULT_SEED: &[u8] = b"liq_vault";
+/// Independent PDA holding the dividend-round signing authority. Kept separate from
+/// `distributor` (the keeper's hot key that fires auto top-ups) so the dividend signer can
+/// be a cold wallet / multisig without disabling automated liquidity. Seeds ["dividend_auth"].
+pub const DIVIDEND_AUTH_SEED: &[u8] = b"dividend_auth";
 /// System-owned SOL buffer, used to wrap SOL out of the program's own vaults.
 pub const SOL_BUFFER_SEED: &[u8] = b"sol_buffer";
 /// Platform-wide launch counter, read by the site for "tokens launched".
 pub const STATS_SEED: &[u8] = b"stats";
 /// 20 SOL floor for a dividend round — set deliberately low so the feature actually fires.
 pub const DIVIDEND_THRESHOLD_LAMPORTS: u64 = 20 * 1_000_000_000;
+/// Hard ceiling on a single dividend round: 200 SOL. The floor stays the adjustable
+/// `dividend_threshold` (20 SOL on mainnet), so a round is bounded to 20–200 SOL there.
+pub const DIVIDEND_MAX_LAMPORTS: u64 = 200 * 1_000_000_000;
 /// Hard cap on FAIR ever added to pools: 500,000,000 (half of supply), counted across
 /// every top-up in `config.fair_added_to_pools`.
 pub const FAIR_ADD_CAP_TOKENS: u64 = 500_000_000; // 500M FAIR, converted with the mint's decimals
@@ -1816,6 +1935,16 @@ pub struct FeeRoute {
     pub bump: u8,
 }
 
+/// Signing authority for dividend rounds, kept in its own PDA so it can be a cold wallet /
+/// multisig independent of `distributor` (the keeper's hot key). `init` is distributor-only;
+/// `set` is signed by the current authority, so custody rotates by consent, never by seizure.
+#[account]
+#[derive(InitSpace)]
+pub struct DividendAuth {
+    pub authority: Pubkey,
+    pub bump: u8,
+}
+
 /// Cliff before any dev token unlocks: 180 days.
 pub const DEV_CLIFF_SECONDS: i64 = 180 * 86_400;
 /// One release period: 30 days. Ten periods after the 180-day cliff, so the allocation
@@ -1824,11 +1953,9 @@ pub const DEV_PERIOD_SECONDS: i64 = 30 * 86_400;
 /// Number of equal monthly releases.
 pub const DEV_RELEASES: u64 = 10;
 
-/// The only key allowed to run `initialize_config`. The config PDA can be created exactly
-/// once and every field in it is immutable, so an unauthenticated initialiser would simply
-/// seize the whole protocol's parameters (distributor / dev_beneficiary / ops_dest).
-/// **Mainnet build: replace this with the Ledger deployer address before deploying.**
-pub const CONFIG_INIT_AUTHORITY: Pubkey = pubkey!("JAw2puwRMQ3z29sv7LnHn5x12SprJfVhCg6qQUeq4DHk");
+/// `initialize_config` is gated by the program's live upgrade authority (read from
+/// ProgramData), not a hard-coded address: the same bytecode inits on Devnet and Mainnet.
+/// Mainnet order: deploy under the Ledger upgrade authority → init → then rotate/renounce.
 
 #[account]
 #[derive(InitSpace)]
@@ -1858,6 +1985,7 @@ pub struct ClaimRecord {
 // ---------------------------------------------------------------- contexts
 
 #[derive(Accounts)]
+#[instruction(fair_mint: Pubkey)]
 pub struct InitializeConfig<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
@@ -1880,6 +2008,11 @@ pub struct InitializeConfig<'info> {
     /// CHECK: system-owned buffer PDA, the spendable liquidity vault.
     #[account(mut, seeds = [SOL_BUFFER_SEED], bump)]
     pub sol_buffer: UncheckedAccount<'info>,
+    /// CHECK: this program's ProgramData account; upgrade authority read in the handler.
+    pub program_data: UncheckedAccount<'info>,
+    /// The live FAIR mint, used only to fool-proof `dev_vest_total == supply / 20`.
+    #[account(address = fair_mint)]
+    pub fair_mint_acc: InterfaceAccount<'info, Mint>,
     pub system_program: Program<'info, System>,
 }
 
@@ -2314,20 +2447,52 @@ pub struct SplitFees<'info> {
 pub struct PostDividendRoot<'info> {
     #[account(mut, seeds = [CONFIG_SEED], bump)]
     pub config: Account<'info, Config>,
-    #[account(mut, address = config.distributor)]
-    pub distributor: Signer<'info>,
+    #[account(seeds = [DIVIDEND_AUTH_SEED], bump = dividend_auth.bump)]
+    pub dividend_auth: Account<'info, DividendAuth>,
+    /// Only the dividend authority (cold wallet / multisig) may post a round — not the
+    /// keeper's distributor key, so a compromised keeper cannot forge a dividend root.
+    #[account(mut, address = dividend_auth.authority)]
+    pub dividend_authority: Signer<'info>,
     /// CHECK: lamport-only vault.
     #[account(seeds = [DIVIDEND_VAULT_SEED], bump = config.dividend_vault_bump)]
     pub dividend_vault: UncheckedAccount<'info>,
     #[account(
         init,
-        payer = distributor,
+        payer = dividend_authority,
         space = 8 + DividendRound::INIT_SPACE,
         seeds = [b"round", config.dividend_round.to_le_bytes().as_ref()],
         bump
     )]
     pub round_state: Account<'info, DividendRound>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct InitDividendAuth<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
+    #[account(address = config.distributor)]
+    pub distributor: Signer<'info>,
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + DividendAuth::INIT_SPACE,
+        seeds = [DIVIDEND_AUTH_SEED],
+        bump
+    )]
+    pub dividend_auth: Account<'info, DividendAuth>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SetDividendAuth<'info> {
+    #[account(mut, seeds = [DIVIDEND_AUTH_SEED], bump = dividend_auth.bump)]
+    pub dividend_auth: Account<'info, DividendAuth>,
+    /// Must equal the current authority; checked in handler.
+    #[account(mut)]
+    pub current_authority: Signer<'info>,
 }
 
 #[derive(Accounts)]
@@ -2520,7 +2685,7 @@ pub struct AutoAddLiquidity<'info> {
     pub pair_ata: InterfaceAccount<'info, TokenAccount>,
     /// CHECK: liquidity vault PDA — owns the retained pair-reserve bucket created by
     /// `split_fees`; the merge step at the top of the instruction signs with its seeds.
-    #[account(seeds = [LIQ_VAULT_SEED], bump = config.liq_vault_bump)]
+    #[account(mut, seeds = [LIQ_VAULT_SEED], bump = config.liq_vault_bump)]
     pub liq_vault: UncheckedAccount<'info>,
     #[account(mut, associated_token::mint = fair_mint, associated_token::authority = liq_vault, associated_token::token_program = fair_token_program)]
     pub liq_pair_ata: InterfaceAccount<'info, TokenAccount>,
@@ -2532,6 +2697,34 @@ pub struct AutoAddLiquidity<'info> {
     pub nft_token_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SweepLiquidity<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// Only the distributor (keeper) may run the post-cap cleanup.
+    #[account(address = config.distributor)]
+    pub distributor: Signer<'info>,
+    #[account(mut, seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
+    pub fair_mint: InterfaceAccount<'info, Mint>,
+    /// CHECK: liquidity vault PDA whose SOL is swept to dividends.
+    #[account(mut, seeds = [LIQ_VAULT_SEED], bump = config.liq_vault_bump)]
+    pub liq_vault: UncheckedAccount<'info>,
+    #[account(mut, associated_token::mint = fair_mint, associated_token::authority = liq_vault, associated_token::token_program = fair_token_program)]
+    pub liq_pair_ata: InterfaceAccount<'info, TokenAccount>,
+    #[account(mut, token::mint = fair_mint, token::authority = config)]
+    pub pair_ata: InterfaceAccount<'info, TokenAccount>,
+    /// CHECK: lamport-only dividend vault, receives the swept SOL.
+    #[account(mut, seeds = [DIVIDEND_VAULT_SEED], bump = config.dividend_vault_bump)]
+    pub dividend_vault: UncheckedAccount<'info>,
+    /// CHECK: operations wallet, must equal config.ops_dest; receives the swept FAIR.
+    #[account(address = config.ops_dest)]
+    pub ops_dest: UncheckedAccount<'info>,
+    #[account(mut, associated_token::mint = fair_mint, associated_token::authority = ops_dest, associated_token::token_program = fair_token_program)]
+    pub ops_ata: InterfaceAccount<'info, TokenAccount>,
+    pub fair_token_program: Interface<'info, TokenInterface>,
 }
 
 // ---------------------------------------------------------------- merkle
