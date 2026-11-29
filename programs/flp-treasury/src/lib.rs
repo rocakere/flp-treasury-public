@@ -5,7 +5,7 @@ use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_interface::{self, Burn, Mint, TokenAccount, TokenInterface};
 use solana_keccak_hasher::hashv;
 
-declare_id!("3uvGiB1BshLcuLBtGk6bJceYGoYruPo3mxLs39tc4vGT");
+declare_id!("9XE6R83umBfHy8th49qLtNv1zhvfhmKHDNyHQTPvFmsP");
 
 /// The DAMM SDK builds `solana_instruction::Instruction`; convert into the exact
 /// `anchor_lang::solana_program::instruction::Instruction` anchor passes to `invoke_signed`,

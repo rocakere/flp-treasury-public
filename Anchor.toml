@@ -6,7 +6,7 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-flp_treasury = "3uvGiB1BshLcuLBtGk6bJceYGoYruPo3mxLs39tc4vGT"
+flp_treasury = "9XE6R83umBfHy8th49qLtNv1zhvfhmKHDNyHQTPvFmsP"
 
 [registry]
 url = "https://api.apr.dev"
