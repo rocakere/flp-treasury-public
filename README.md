@@ -11,7 +11,7 @@ Rebuild and check any deployment:
 ```bash
 solana-verify build --library-name flp_treasury
 # or, against a specific deployment:
-solana-verify verify-from-repo -u <RPC> --program-id 9XE6R83umBfHy8th49qLtNv1zhvfhmKHDNyHQTPvFmsP \
+solana-verify verify-from-repo -u <RPC> --program-id HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4 \
   https://github.com/rocakere/flp-treasury-public --commit-hash <commit>
 ```
 

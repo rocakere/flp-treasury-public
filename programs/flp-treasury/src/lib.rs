@@ -5,7 +5,7 @@ use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_interface::{self, Burn, Mint, TokenAccount, TokenInterface};
 use solana_keccak_hasher::hashv;
 
-declare_id!("9XE6R83umBfHy8th49qLtNv1zhvfhmKHDNyHQTPvFmsP");
+declare_id!("HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4");
 
 /// The DAMM SDK builds `solana_instruction::Instruction`; convert into the exact
 /// `anchor_lang::solana_program::instruction::Instruction` anchor passes to `invoke_signed`,
@@ -627,9 +627,7 @@ pub mod flp_treasury {
         let keep_part = sol_amount.checked_sub(buy_part).ok_or(FlpError::MathOverflow)?;
         require!(buy_part > 0 && keep_part > 0, FlpError::NothingToSplit);
 
-        // 5亿 FAIR hard cap, with the 450M depth reserve already counted in.
-        let fair_used = ctx.accounts.pair_ata.amount; // refined below by the real delta
-        let _ = fair_used;
+        // 5亿 FAIR hard cap on the cumulative FAIR that has gone into the pool.
         require!(
             ctx.accounts.config.fair_added_to_pools <= cap,
             FlpError::CapReached
@@ -2481,6 +2479,11 @@ pub struct ClaimPoolFee<'info> {
 pub struct AutoAddLiquidity<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
+    /// Only the distributor may move SOL out of the buffer into the pool: the buy half is
+    /// an irreversibly locked market order, so an open door here would let anyone pick the
+    /// price. The keeper holds this key and fires on its own schedule.
+    #[account(address = config.distributor)]
+    pub distributor: Signer<'info>,
     #[account(mut, seeds = [CONFIG_SEED], bump)]
     pub config: Account<'info, Config>,
     pub fair_mint: InterfaceAccount<'info, Mint>,
