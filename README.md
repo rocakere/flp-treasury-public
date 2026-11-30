@@ -3,7 +3,7 @@
 Solana 公平发射协议的链上钱库程序（Anchor）。官网：<https://fairbackers.com> · 白皮书：<https://fairbackers.com/whitepaper>
 
 收税 → 拆桶（40 销毁 / 30 分红 / 20 加池 / 10 运营）→ 分红 merkle 申领 → 买入销毁 → 加池并永久锁 LP。
-**无 setter、无暂停、无迁移、无增发 / 冻结 / 白名单；主网上线后升级权烧 None。**
+**比例、上限、释放曲线是编译期常量；可变面只有两个触发阈值与三个收款地址，且都必须现任持有者签名（见 `IMMUTABILITY.md` 第五节）。无暂停、无迁移、无增发 / 冻结 / 白名单；主网上线后升级权烧 None。**
 
 > 本仓是**去密钥公开镜像**：只含源码与配置，不含任何 keypair / `.env` / `keys/` / 日志。
 > 指令逐条权限边界与常量表见 [`IMMUTABILITY.md`](./IMMUTABILITY.md)；keeper 自动化源码见 [`keeper/`](./keeper)。

@@ -9,7 +9,7 @@
 
 | # | 承诺 | 如何兑现 | 可验证方式 |
 |---|---|---|---|
-| 1 | 规则不可改 | 所有比例、阈值、上限都是编译期 `const`，链上没有 setter | 源码 + `grep` 证据（本文第四节） |
+| 1 | 规则不可改 | 所有比例（40/30/20/10、85/10/5）与上限（5 亿 FAIR 加池、dev 释放曲线）都是编译期 `const`；**仅两个触发阈值与三个收款地址可变**，且各自有签名门槛（见第五节） | 源码 + `grep` 证据（本文第四节）+ 第五节可变面清单 |
 | 2 | 程序不可换 | 上线后执行 `solana program set-upgrade-authority --final`，升级权置 `None` | `solana program show` 显示 `Authority: none` |
 | 3 | 资金不可被挪用 | 所有金库都是程序拥有的 PDA，接收方与金额由 `seeds` 和常量固定，任意人可调用但不能改去向 | 逐条看本文第三节 |
 
@@ -99,13 +99,14 @@
 
 ---
 
-## 四、"全仓无 setter / 无 upgrade / 无 close" 的证据
+## 四、"参数不可被任意人改 / 无 upgrade / 无 close" 的证据
 
 以下命令在任何一台装了源码的机器上都能复现（仓库根目录执行）：
 
 ```bash
-# 1) 没有任何 set_ 开头的指令
-grep -rn "pub fn set_" programs/flp-treasury/src/lib.rs      # 预期：无输出
+# 1) 所有 set_* 都在同一交易里用 require_keys_eq! 卡死签名（无一个是 permissionless）
+grep -n "pub fn set_" programs/flp-treasury/src/lib.rs      # 预期：8 条，全部在第五节列出
+grep -n "require_keys_eq!" programs/flp-treasury/src/lib.rs  # 每条 set_* 上方都有对应门槛
 
 # 2) 代码里不出现升级权相关逻辑（升级权属于 ProgramData，不在程序内）
 grep -rn "set_upgrade_authority\|upgrade_authority" programs/flp-treasury/src/lib.rs   # 预期：无输出
@@ -121,7 +122,7 @@ grep -rn "realloc\|migrate" programs/flp-treasury/src/lib.rs  # 预期：仅注�
 grep -n "pub const" programs/flp-treasury/src/lib.rs
 
 # 6) 指令总数
-grep -c "    pub fn " programs/flp-treasury/src/lib.rs        # 预期：18
+grep -c "    pub fn " programs/flp-treasury/src/lib.rs        # 预期：27
 ```
 
 链上侧证据（上线后任何人可查）：
@@ -133,19 +134,25 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 
 ---
 
-## 五、仅有的两个签名门槛及其边界
+## 五、仅有的签名门槛与可变面
 
-`distributor` 是本程序唯一持续需要的签名者，用于三条指令：
+**`distributor`**：`record_launch`、`post_dividend_root`、`set_token_pool`、`set_fair_curve`、`set_token_curve`、`set_liq_topup_threshold`、`set_dividend_threshold`，以及 kind 1 的 `set_treasury`（轮换 distributor 自身）。它**不能**改比例、不能改金库地址（只能换成"自己签名指定的新地址"）、不能增发、不能提走金库。
 
-- `record_launch`：往统计里累加发币数量与募集额
-- `post_dividend_root`：发布本轮分红的 merkle root（金额受金库余额与 20 SOL 下限双重约束）
-- `set_token_pool`：把某个新币的 DAMM v2 池地址一次性写入 `token_cfg`（只能写一次）
+**现任持有者轮换（三个地址）**：
 
-它**不能**改比例、**不能**改金库、**不能**增发、**不能**提走金库（领取必须靠持有人自己的 proof）。换句话说，它是"记账员 + 发榜员"，不是"管理员"。
+| 指令 | 谁签 | 改什么 |
+|---|---|---|
+| `set_treasury(0, dest)` | 当前 `ops_dest` | 运营收款地址 → 可换多签/冷钱包 |
+| `set_treasury(1, dest)` | 当前 `distributor` | 记账员地址 |
+| `set_dividend_auth(new)` | 当前 `dividend_auth.authority` | 分红签名者（与 keeper 热钥解耦） |
+
+**两个触发阈值**（分红轮门槛、加池门槛）：`distributor` 可调，代码只要求 `> 0`，当前均为 20 SOL。这是运营弹性：分红轮的时间表可被推迟，但比例、金库去向与 5 亿加池上限不受影响。
+
+**每币一次性 pin**（`set_token_fee_route` 由该币 creator 调用一次；曲线/池 pin 由 distributor 调用一次）：二次调用直接失败。
 
 另有一次性门槛：`initialize_config` 的 payer 必须等于编译期常量 `CONFIG_INIT_AUTHORITY`。这道锁只存在一次（config 只能建一次），作用是不让任何人抢在部署者之前把 config 初始化成自己的地址。**主网构建必须把这个常量换成 Ledger 部署者地址**，本地/测试构建用的是 `JAw2pu…`（`dev-amm` 场景）。
 
-`distributor` 在 `initialize_config` 时一次性写入，之后没有修改指令。因此它的私钥管理方式是上线前必须定稿的一件事（单签 / 多签），详见项目决策记录。
+`distributor` 在 `initialize_config` 时一次性写入，可经 `set_treasury(1, …)` 由现任者轮换。因此它的私钥管理方式是上线前必须定稿的一件事（单签 / 多签），详见项目决策记录。
 
 ---
 
@@ -155,7 +162,7 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 2. `solana program show` → 确认 `Authority: none`（否则"不可变"不成立，直接质疑）。
 3. 按 commit 重新 `anchor build` → `sha256sum target/deploy/flp_treasury.so` 应一致（可复现构建）。
 4. 对照本文第二节的常量表与源码，确认数字一致。
-5. 逐条对照第三节的 17 条指令，确认没有第 18 条。
+5. 逐条对照第三节的 19 条核心指令 + 第五节的可变面，确认没有第 27 条以外的入口（`grep -c "    pub fn "` 应为 27）。
 
 ---
 

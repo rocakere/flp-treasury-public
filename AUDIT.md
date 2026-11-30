@@ -8,26 +8,30 @@ Last updated: 2026-11-30 · Scope: `programs/flp-treasury/src/lib.rs` @ commit `
 
 | Item | Detail |
 |---|---|
-| Program | `flp-treasury` (Anchor 0.31), 18 instructions |
+| Program | `flp-treasury` (Anchor 0.31), 27 instructions |
 | Method | line-by-line permission review, constant-table review, read-only Devnet regression, full dry runs (launch → curve → graduation → migration → dividend claim → liquidity top-up → burn) |
 | Out of scope | DBC / DAMM v2 / Token-2022 external programs, keeper host security, front-end |
 | Result | on-chain state matches the source design; no unilateral fund exit found; limitations in §4 |
 
 ## 2. Permission boundary
 
-Two signing gates only:
+**Immutable = the economics.** 40/30/20/10 split, sub-token 85/10/5, `FAIR_ADD_CAP` 500,000,000, dev reserve (180-day cliff + 10 × 30-day tranches), permanent LP lock, no mint / freeze / transfer tax — compile-time constants, no on-chain entry to change them.
 
-- `distributor` — bookkeeping: `record_launch`, `post_dividend_root`, `set_token_pool`
-- the one-shot payer of `initialize_config`
+**Mutable surface = three classes, each signature-gated:**
 
-Everything else is permissionless, but every destination is pinned by `config` and `seeds`: a caller can perform the protocol's work, never redirect it.
+| Surface | Who signs | Bound |
+|---|---|---|
+| `set_dividend_threshold`, `set_liq_topup_threshold` | `config.distributor` (`require_keys_eq!`) | `threshold > 0`; ratios and destinations unaffected |
+| `set_treasury` kind 0 / kind 1 | current `ops_dest` / current `distributor` | rotates a destination address only (multisig / cold wallet) |
+| `set_dividend_auth` | current `dividend_auth.authority` | rotates the dividend signer |
+| `set_token_fee_route` | that token's `creator` (one-shot `init`) | second call fails (PDA exists) |
+| `set_fair_curve`, `set_token_curve`, `set_token_pool`, `bind_token_curve`, `bind_token_pool` | `distributor` | one-shot pin; accounts must be owned by DBC / `cp_amm_program` |
 
-- No `set_*` setters — fees (1.5% curve / 0.5% post-migration), split (40/30/20/10), sub-token split (85/10/5), thresholds (20 SOL dividend, 20 SOL top-up), `FAIR_ADD_CAP` (500,000,000) are compile-time constants
-- No pause / close / migrate / realloc / proxy-upgrade entry
-- No mint, freeze, whitelist, blacklist, transfer tax (no Token-2022 TransferFee extension)
-- Dividends: claim-only, Merkle proof + per-round `claim` PDA (no double claim), unclaimed rolls into the next round
+**Everything else is permissionless "do the protocol's work"**: `split_sol_fees`, `burn_fair_from_buyback`, `auto_add_liquidity`, `sweep_liquidity`, `swap_bucket_to_sol`, `claim_curve_fee`, `claim_pool_fee`, `claim_token_curve_fee`, `claim_token_pool_fee`, `claim_dividend`, `claim_dev_vested`, `withdraw_ops`, plus one-shot inits. Every destination is pinned by `config` / `seeds` / `require_keys_eq!`, so a caller executes but never redirects.
+
+- Dividends: Merkle proof, per-round `claim` PDA (no double claim); unclaimed rolls into the next round
+- Dev vest: permissionless trigger, pays only the beneficiary written into `config`, 180d cliff then 10 tranches
 - LP: program PDA + permanent lock; top-ups capped at 500M FAIR, then routed to burn
-- Dev vest: 5% of genesis supply, cliff 180d, 10 tranches × 30d, read-only accounting (no withdrawal instruction)
 
 ## 3. Devnet on-chain regression — 22 / 22 passed
 
@@ -71,6 +75,7 @@ PROXY=http://127.0.0.1:20848 RPC=https://devnet.helius-rpc.com/?api-key=... node
 4. **Thin liquidity around launch and migration.** Large sells move price hard. Common to any new pool, not a contract defect.
 5. **Opening MEV.** Jito bundles reduce sandwich risk at pool creation and migration; they cannot protect the first seconds of trading.
 6. **Anonymous team.** Telegram + public handle only, no legal entity to pursue.
+7. **Two thresholds are adjustable.** Dividend and top-up thresholds are set by `distributor` (currently 20 SOL; code requires only `> 0`), so the dividend-round timetable can be delayed. Ratios, destinations and caps are unaffected. The distributor moves to a multisig before mainnet, then the thresholds are fixed.
 
 ## 5. Verifiable build (Devnet, green)
 
@@ -98,10 +103,9 @@ solana-verify's remote worker currently accepts **mainnet only**, so the Devnet 
 
 ```bash
 solana -u <rpc> program show HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4   # Authority: none after mainnet renounce
-solana -u <rpc> program dump HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4 x.so && sha256sum x.so
-grep -n "pub fn set_" programs/flp-treasury/src/lib.rs      # expect: no output
-grep -c "    pub fn " programs/flp-treasury/src/lib.rs      # expect: 18
-solana-verify get-program-hash -u <rpc> HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4
+solana-verify get-program-hash -u <rpc> HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4   # expect 0b7caaaf…
+grep -c "    pub fn " programs/flp-treasury/src/lib.rs      # expect 27
+grep -n "require_keys_eq!(" programs/flp-treasury/src/lib.rs # every set_* is signature-gated
 ```
 
 Report security issues to @rocake118 on Telegram; paid by severity after confirmation.
