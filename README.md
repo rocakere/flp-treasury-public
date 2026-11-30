@@ -13,21 +13,34 @@ Solana 公平发射协议的链上钱库程序（Anchor）。官网：<https://f
 | 项 | 值 |
 |---|---|
 | Devnet Program ID | `HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4` |
-| Devnet 链上字节码 sha256（`solana program dump` 实测） | `dcecf83eb3469bddcf78596eae1f2317de5a79a046c84bc8190ee752f2c65179`（728672 字节） |
-| 本镜像当前 commit | `c6e3a53`（sync: current contract source + keeper bots） |
+| Devnet 链上 program hash（`solana-verify get-program-hash`） | `0b7caaafdf757ea4699ac917d78191a9537b144a214b111116b6be0031368db5` |
+| Devnet 链上字节码 sha256（`solana program dump` 实测） | `7C85790CA1B046762F58D7EC786C4660F06620D1027D93BD6E88F44E82B443F2`（728672 字节，含 loader 分配的尾部零填充） |
+| 可验证构建（devnet 绿标） | 冻结算源 commit `ea99a55` → Docker `solanafoundation/solana-verifiable-build`（Solana v4.2.0）构建 → 产物 565,976 B，executable hash = `0b7caaaf…` = **链上 program hash** |
+| 构建产物 sha256 | `A7AF1578EAC27A89F797728266C85E3896DCC116EE18AFCAEEAB6DFADCC9448C` |
+| 升级交易（slot 527973339） | `brzGwpAu5X48oGJgaQSj1rRojdSuQBf2gNdoXAw43xYpYki9Mm5knaZQm75dzWhD3RPAuvE6ycmDVrNnFdguDZA` |
+| 链上验证记录 PDA（repo + commit + 部署 slot） | `9gFyXVXy4GdLPQWHA9KawFWgZJqhTxKCnUG8yF6dwBbc` |
 | FAIR logo 永久 uri（Arweave） | `https://arweave.net/2fE6AzPyhF7j4MHZ8QSNhcVNzpVHMLp5NwJatEbsUPQt`（image/png，sha256 `1fb2ce3904403e3d91be72a7c06f21e257723c12e96873aed66736ab8d3b80b7`） |
-| 主网 Program ID | 待发射（发射后在此公布，并附 solana-verify 绿标与烧权签名） |
+| 主网 Program ID | 待发射（发射后在此公布，并附 solana-verify remote job 结果与烧权签名） |
 
 **核验方式（任何人可复现）**
 
 ```bash
 solana -u <rpc> program dump HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4 dump.so
-sha256sum dump.so   # 应等于上表链上字节码 sha256
+sha256sum dump.so   # 应等于上表链上字节码 sha256（注意：dump 含尾部零填充，program hash 请用 solana-verify 取）
+solana-verify get-program-hash -u <rpc> HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4   # 应为 0b7caaaf…
 solana -u <rpc> program show HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4   # 主网烧权后 Authority: none
 ```
 
-源码 ↔ 链上字节的**可验证构建**（solana-verify 远程构建比对）以**主网冻结 commit** 为准重新跑一次并公布绿标；
-devnet 期间源码迭代快于升级节奏，历史 verify 产物不作为当前锚点。本地 `anchor build` 的 `.so` 哈希因工具链差异不等于链上哈希，**不要**拿本地哈希当锚点。
+本地重建并比对（会从本仓 clone + 用同一 Docker 镜像构建，与上表 hash 对齐）：
+
+```bash
+solana-verify verify-from-repo --commit-hash ea99a55 --library-name flp_treasury \
+  --program-id HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4 -u <rpc> \
+  https://github.com/rocakere/flp-treasury-public
+```
+
+内部审计与 22 条链上回归：见 [`AUDIT.md`](./AUDIT.md)（明确标注 internal，第三方审计 pending）。
+solana-verify 的远程 worker 目前只接主网，因此 devnet 的“绿”由 **本地确定性重建 + 链上字节比对 + 链上验证 PDA** 三件套构成；主网会跑 remote job 并公布 job 结果。
 
 ## 目录
 
