@@ -15,6 +15,7 @@ Solana 公平发射协议的链上钱库程序（Anchor）。官网：<https://f
 | Devnet Program ID | `HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4` |
 | Devnet 链上字节码 sha256（`solana program dump` 实测） | `dcecf83eb3469bddcf78596eae1f2317de5a79a046c84bc8190ee752f2c65179`（728672 字节） |
 | 本镜像当前 commit | `c6e3a53`（sync: current contract source + keeper bots） |
+| FAIR logo 永久 uri（Arweave） | `https://arweave.net/2fE6AzPyhF7j4MHZ8QSNhcVNzpVHMLp5NwJatEbsUPQt`（image/png，sha256 `1fb2ce3904403e3d91be72a7c06f21e257723c12e96873aed66736ab8d3b80b7`） |
 | 主网 Program ID | 待发射（发射后在此公布，并附 solana-verify 绿标与烧权签名） |
 
 **核验方式（任何人可复现）**
