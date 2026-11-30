@@ -174,9 +174,9 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 | 项目 | 值 |
 |---|---|
 | 程序名 | `flp-treasury` |
-| 指令数 | 18 |
-| 本地构建 `.so` 大小 | `613736` 字节 |
-| 本地构建 `.so` sha256 | `36b8b3ecd2835ec0ea8f375d4056ad2f4aa50229d9fd5d7627d8bbee5454ab80` |
-| 状态 | 本地验证器全流程通过（`initialize_config` + `init_stats` + 账户反序列化正常） |
+| Devnet Program ID | `HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4` |
+| Devnet 链上字节码 sha256（`solana program dump` 实测） | `dcecf83eb3469bddcf78596eae1f2317de5a79a046c84bc8190ee752f2c65179`（728672 字节） |
+| 公开镜像 commit | `c6e3a53` |
+| 状态 | Devnet 全流程通过；主网 Program ID / verify 绿标 / 烧权签名待发射后公布 |
 
-> 正式主网版本以发布时公布的 commit、`.so` hash 与 `solana program show` 截图为准；本节数字随每次重新构建而变，仅作为当次构建的对照值。
+> 源码 ↔ 链上字节的可验证构建以**主网冻结 commit** 重跑 solana-verify 为准。本地 `anchor build` 哈希因工具链差异不等于链上哈希，不作为锚点；历史 verify 产物随源码迭代已过期。
