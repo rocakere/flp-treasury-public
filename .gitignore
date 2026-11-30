@@ -3,3 +3,7 @@ node_modules
 keys
 .local-*
 *.bak_*
+
+keeper/*.env
+keeper/*.log
+*.log

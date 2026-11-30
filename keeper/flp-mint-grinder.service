@@ -1,0 +1,20 @@
+# FAIR vanity-mint pool refill — keeps the private Blob pool topped up so every
+# platform launch (devnet & mainnet) can take a pre-ground "…fair" mint keypair.
+# Same unit ships to the mainnet VPS; only mint-grinder.env changes (no PROXY there).
+[Unit]
+Description=FAIR vanity mint pool refill (fair-suffix mint keypairs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/d/flpwe3/flp-backers
+EnvironmentFile=/mnt/d/flpwe3/flp-treasury/keeper/mint-grinder.env
+ExecStart=/usr/bin/node /mnt/d/flpwe3/flp-backers/scripts/grind-mint-pool.mjs --target 1000 --batch 25 --watch
+Restart=always
+RestartSec=30
+StandardOutput=append:/mnt/d/flpwe3/flp-treasury/keeper/mint-grinder.log
+StandardError=append:/mnt/d/flpwe3/flp-treasury/keeper/mint-grinder.log
+
+[Install]
+WantedBy=multi-user.target

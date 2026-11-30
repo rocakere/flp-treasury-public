@@ -128,8 +128,15 @@ pub mod flp_treasury {
                 require_keys_eq!(payer_key, upgrade_authority, FlpError::Unauthorized);
             }
         }
-        // tag==0（authority=None：本地测试预加载/不可升级）：退化为 config PDA 单次 init 门
+        // tag==0（authority=None：本地 immutable 预加载）：退化为 config PDA 单次 init 门。
+        // 主网风险（先 renounce 后 init 被抢跑）靠运行顺序消解：④ runbook 强制"先 init 再 renounce"，
+        // 且 init 前断言 upgrade authority 非 None（见审计 A18）。本地回归依赖 tag==0 预加载，故保留。
         require!(tag == 0 || tag == 1, FlpError::Unauthorized);
+        // 租金常量与链上 rent sysvar 对齐：租金一旦调整，init 直接失败（fail-closed），
+        // 而不是让硬编码常量静默错分 / 错扣 WSOL 往返租金。
+        let rent = anchor_lang::solana_program::rent::Rent::get()?;
+        require!(RENT_MIN_LAMPORTS == rent.minimum_balance(0), FlpError::BadConfig);
+        require!(WSOL_ATA_RENT == rent.minimum_balance(165), FlpError::BadConfig);
         // Fool-proof the one irreversible number: the dev allocation must be exactly 5% of the
         // mint's live supply (supply / 20), so a mis-scaled mainnet init can never land.
         require!(
@@ -252,27 +259,6 @@ pub mod flp_treasury {
         config.dividend_threshold = DIVIDEND_THRESHOLD_LAMPORTS;
         Ok(())
     }
-
-    /// Create the system-owned SOL buffer for an already-initialised config.
-    pub fn init_sol_buffer(ctx: Context<InitSolBuffer>) -> Result<()> {
-        invoke_signed(
-            &system_instruction::create_account(
-                ctx.accounts.payer.key,
-                ctx.accounts.sol_buffer.key,
-                RENT_MIN_LAMPORTS,
-                0,
-                &anchor_lang::system_program::ID,
-            ),
-            &[
-                ctx.accounts.payer.to_account_info(),
-                ctx.accounts.sol_buffer.to_account_info(),
-                ctx.accounts.system_program.to_account_info(),
-            ],
-            &[&[SOL_BUFFER_SEED, &[ctx.bumps.sol_buffer]]],
-        )?;
-        Ok(())
-    }
-
 
     /// 记录一次协议发币：累计发币数量与曲线募集额（供前端「已发币总量」读取）。
     pub fn record_launch(ctx: Context<RecordLaunch>, raised_lamports: u64) -> Result<()> {
@@ -636,18 +622,9 @@ pub mod flp_treasury {
             )?;
             ctx.accounts.pair_ata.reload()?;
         }
-        // 0b. Drain the liquidity vault's SOL into sol_buffer (decision 1A). `liq_vault` is a
-        //     program-owned lamport vault, so the program debits it directly and credits the
-        //     fixed `sol_buffer` account. There is no standalone drain instruction and no
-        //     caller-chosen destination; the rent floor is kept so the vault stays alive.
-        {
-            let liq = ctx.accounts.liq_vault.to_account_info();
-            let drain = liq.lamports().saturating_sub(RENT_MIN_LAMPORTS);
-            if drain > 0 {
-                **liq.try_borrow_mut_lamports()? -= drain;
-                **ctx.accounts.sol_buffer.to_account_info().try_borrow_mut_lamports()? += drain;
-            }
-        }
+        // 0b. Drain of the liquidity vault's SOL into sol_buffer happens at the END of this
+        //     instruction (after every CPI): CPIs refresh liq_vault's lamports from the runtime,
+        //     so a direct rebalance done here would be clobbered and break balance conservation.
         let vault_lamports = ctx.accounts.sol_buffer.to_account_info().lamports();
         require!(
             vault_lamports >= ctx.accounts.config.liq_topup_threshold + sol_amount,
@@ -901,6 +878,18 @@ pub mod flp_treasury {
             ],
             &[signer],
         )?;
+
+        // 0b (deferred). Merge the liquidity vault's SOL into sol_buffer for the NEXT top-up.
+        // liq_vault is program-owned so the debit is legal; sol_buffer is system-owned and only
+        // receives (anchor-close style credit). Done after all CPIs so nothing refreshes it away.
+        {
+            let liq = ctx.accounts.liq_vault.to_account_info();
+            let drain = liq.lamports().saturating_sub(RENT_MIN_LAMPORTS);
+            if drain > 0 {
+                **liq.try_borrow_mut_lamports()? -= drain;
+                **ctx.accounts.sol_buffer.to_account_info().try_borrow_mut_lamports()? += drain;
+            }
+        }
         Ok(())
     }
 
@@ -1060,6 +1049,8 @@ pub mod flp_treasury {
         let tc_key = ctx.accounts.token_config.key();
         let mint_key = ctx.accounts.token_config.mint;
         let data = ctx.accounts.dbc_pool.try_borrow_data()?;
+        // 偏移护栏：账户必须长到能容纳最远字段，升级/仿冒短账户直接 fail-closed。
+        require!(data.len() >= DBC_POOL_BASE_MINT_OFFSET + 32, FlpError::BadConfig);
         require_keys_eq!(
             pubkey_at(&data, DBC_POOL_CONFIG_OFFSET)?,
             ctx.accounts.dbc_config.key(),
@@ -1107,6 +1098,8 @@ pub mod flp_treasury {
         let has_curve = ctx.accounts.token_config.dbc_pool != Pubkey::default();
         let print_now = ctx.accounts.token_config.pool;
         let data = ctx.accounts.pool.try_borrow_data()?;
+        // 偏移护栏：账户必须长到能容纳 token_a_mint 字段，升级/仿冒短账户直接 fail-closed。
+        require!(data.len() >= DAMM_POOL_TOKEN_A_MINT_OFFSET + 32, FlpError::BadConfig);
         require_keys_eq!(
             pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFFSET)?,
             mint_key,
@@ -1821,11 +1814,6 @@ pub const DEV_VAULT_SEED: &[u8] = b"dev_vault";
 pub const TOKEN_CFG_SEED: &[u8] = b"token_cfg";
 /// System-owned SOL buffer that parks the buyback proceeds until they are burned into FAIR.
 pub const BUYBACK_BUFFER_SEED: &[u8] = b"buyback_buffer";
-/// Owner PDA of the 10% buyback bucket ATA: seeds ["buyback", mint]. Using a dedicated
-/// owner (instead of `token_config`) makes the bucket address distinct from fee/burn buckets.
-pub const BUYBACK_SEED: &[u8] = b"buyback";
-/// Owner PDA of the 5% liquidity bucket ATA: seeds ["liq", mint].
-pub const LIQ_SEED: &[u8] = b"liq";
 /// Per-token one-shot fee route PDA: seeds ["fee_route", mint]. Holds the creator-chosen
 /// program-owned destination of the 85% leg (decision 2).
 pub const FEE_ROUTE_SEED: &[u8] = b"fee_route";
@@ -2013,16 +2001,6 @@ pub struct InitializeConfig<'info> {
     /// The live FAIR mint, used only to fool-proof `dev_vest_total == supply / 20`.
     #[account(address = fair_mint)]
     pub fair_mint_acc: InterfaceAccount<'info, Mint>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct InitSolBuffer<'info> {
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    /// CHECK: system-owned buffer PDA.
-    #[account(mut, seeds = [SOL_BUFFER_SEED], bump)]
-    pub sol_buffer: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
 }
 
@@ -2350,100 +2328,6 @@ pub struct SplitSolFees<'info> {
 }
 
 #[derive(Accounts)]
-pub struct SettleTokenTax<'info> {
-    #[account(seeds = [CONFIG_SEED], bump)]
-    pub config: Account<'info, Config>,
-    #[account(
-        mut,
-        seeds = [TOKEN_CFG_SEED, mint.key().as_ref()],
-        bump = token_config.bump
-    )]
-    pub token_config: Account<'info, TokenConfig>,
-    /// Mutable: `settle_token_tax` never rewrites the mint; kept `mut` only because the
-    /// transfer-fee extension is read through the mint account.
-    #[account(mut)]
-    pub mint: InterfaceAccount<'info, Mint>,
-    /// Program-owned ATA that receives the withheld transfer fees.
-    #[account(
-        mut,
-        token::mint = mint,
-        token::authority = token_config
-    )]
-    pub fee_ata: InterfaceAccount<'info, TokenAccount>,
-    /// 85% leg: creator's wallet ATA (ignored when `tax_dest = 1`).
-    #[account(mut, token::mint = mint)]
-    pub creator_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: owner PDA of the 10% bucket — a dedicated owner keeps this address distinct
-    /// from `fee_ata` and `liquidity_ata`, so nobody can redirect the leg into a shared ATA.
-    #[account(seeds = [BUYBACK_SEED, mint.key().as_ref()], bump)]
-    pub buyback_owner: UncheckedAccount<'info>,
-    /// 10% leg: owned by its own PDA, later sold for SOL to buy back and burn FAIR.
-    #[account(
-        mut,
-        associated_token::mint = mint,
-        associated_token::authority = buyback_owner,
-        associated_token::token_program = token_program
-    )]
-    pub buyback_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: owner PDA of the 5% bucket.
-    #[account(seeds = [LIQ_SEED, mint.key().as_ref()], bump)]
-    pub liquidity_owner: UncheckedAccount<'info>,
-    /// 5% leg (+ the waived 85% when `tax_dest = 1`): sold for SOL into the FAIR vault.
-    #[account(
-        mut,
-        associated_token::mint = mint,
-        associated_token::authority = liquidity_owner,
-        associated_token::token_program = token_program
-    )]
-    pub liquidity_ata: InterfaceAccount<'info, TokenAccount>,
-    pub token_program: Interface<'info, TokenInterface>,
-}
-
-#[derive(Accounts)]
-pub struct Harvest<'info> {
-    #[account(seeds = [CONFIG_SEED], bump)]
-    pub config: Account<'info, Config>,
-    #[account(mut, address = config.fair_mint)]
-    pub mint: InterfaceAccount<'info, Mint>,
-    #[account(mut, token::mint = config.fair_mint, token::authority = config)]
-    pub tax_ata: InterfaceAccount<'info, TokenAccount>,
-    pub token_program: Interface<'info, TokenInterface>,
-}
-
-#[derive(Accounts)]
-pub struct SplitFees<'info> {
-    #[account(mut, seeds = [CONFIG_SEED], bump)]
-    pub config: Account<'info, Config>,
-    #[account(mut, token::mint = config.fair_mint, token::authority = config)]
-    pub tax_ata: InterfaceAccount<'info, TokenAccount>,
-    /// The only mint this instruction may split.
-    #[account(mut, address = config.fair_mint)]
-    pub mint: InterfaceAccount<'info, Mint>,
-    /// CHECK: dividend vault PDA — also owns the dividend bucket ATA below, which is what
-    /// makes the four destinations structurally distinct instead of interchangeable.
-    #[account(seeds = [DIVIDEND_VAULT_SEED], bump = config.dividend_vault_bump)]
-    pub dividend_vault: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = config.fair_mint, associated_token::authority = dividend_vault, associated_token::token_program = token_program)]
-    pub dividend_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: system-owned SOL buffer — owns the liquidity-sale bucket ATA.
-    #[account(seeds = [SOL_BUFFER_SEED], bump)]
-    pub sol_buffer: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = config.fair_mint, associated_token::authority = sol_buffer, associated_token::token_program = token_program)]
-    pub liq_sale_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: liquidity vault PDA — owns the pair-reserve bucket ATA.
-    #[account(seeds = [LIQ_VAULT_SEED], bump = config.liq_vault_bump)]
-    pub liq_vault: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = config.fair_mint, associated_token::authority = liq_vault, associated_token::token_program = token_program)]
-    pub liq_pair_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: operations vault PDA — owns the ops bucket ATA.
-    #[account(seeds = [OPS_VAULT_SEED], bump = config.ops_vault_bump)]
-    pub ops_vault: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = config.fair_mint, associated_token::authority = ops_vault, associated_token::token_program = token_program)]
-    pub ops_ata: InterfaceAccount<'info, TokenAccount>,
-    pub token_program: Interface<'info, TokenInterface>,
-}
-
-#[derive(Accounts)]
 pub struct PostDividendRoot<'info> {
     #[account(mut, seeds = [CONFIG_SEED], bump)]
     pub config: Account<'info, Config>,
@@ -2749,61 +2633,6 @@ fn verify_proof(proof: &[[u8; 32]], root: [u8; 32], leaf: [u8; 32]) -> bool {
         node = hash_pair(&node, p);
     }
     node == root
-}
-
-#[derive(Accounts)]
-pub struct SellTokenBucket<'info> {
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    #[account(seeds = [CONFIG_SEED], bump)]
-    pub config: Account<'info, Config>,
-    #[account(
-        mut,
-        seeds = [TOKEN_CFG_SEED, mint.key().as_ref()],
-        bump = token_config.bump
-    )]
-    pub token_config: Account<'info, TokenConfig>,
-    pub mint: InterfaceAccount<'info, Mint>,
-    /// CHECK: owner PDA of the 10% buyback bucket.
-    #[account(seeds = [BUYBACK_SEED, mint.key().as_ref()], bump)]
-    pub buyback_owner: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = mint, associated_token::authority = buyback_owner, associated_token::token_program = token_program)]
-    pub buyback_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: owner PDA of the 5% liquidity bucket.
-    #[account(seeds = [LIQ_SEED, mint.key().as_ref()], bump)]
-    pub liq_owner: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = mint, associated_token::authority = liq_owner, associated_token::token_program = token_program)]
-    pub liquidity_ata: InterfaceAccount<'info, TokenAccount>,
-    pub wsol_mint: InterfaceAccount<'info, Mint>,
-    /// CHECK: WSOL ATA of the token_config PDA; recreated idempotently when closed.
-    #[account(mut)]
-    pub wsol_ata: UncheckedAccount<'info>,
-    /// CHECK: system-owned SOL buffer funding the 20 SOL liquidity top-ups.
-    #[account(mut, seeds = [SOL_BUFFER_SEED], bump)]
-    pub sol_buffer: UncheckedAccount<'info>,
-    /// CHECK: system-owned buffer parking buyback proceeds.
-    #[account(mut, seeds = [BUYBACK_BUFFER_SEED], bump)]
-    pub buyback_buffer: UncheckedAccount<'info>,
-    /// CHECK: the launched token's DAMM v2 pool (token as token_a, WSOL as token_b).
-    #[account(mut, address = token_config.pool)]  // SellTokenBucket
-    pub pool: UncheckedAccount<'info>,
-    /// CHECK: derived by the DAMM program.
-    pub damm_pool_authority: UncheckedAccount<'info>,
-    /// CHECK: pool vault holding the launched token.
-    #[account(mut)]
-    pub token_a_vault: UncheckedAccount<'info>,
-    /// CHECK: pool vault holding WSOL.
-    #[account(mut)]
-    pub token_b_vault: UncheckedAccount<'info>,
-    /// CHECK: DAMM event authority.
-    pub damm_event_authority: UncheckedAccount<'info>,
-    /// CHECK: must equal config.cp_amm_program.
-    #[account(address = config.cp_amm_program)]
-    pub damm_program: UncheckedAccount<'info>,
-    pub token_program: Interface<'info, TokenInterface>,
-    pub wsol_token_program: Interface<'info, TokenInterface>,
-    pub associated_token_program: Program<'info, AssociatedToken>,
-    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]

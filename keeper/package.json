@@ -1,0 +1,15 @@
+{
+  "name": "flp-keeper",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "FLP graduation keeper: progress=2 → migrateToDammV2 → withdrawLeftover → claimPoolFee loop",
+  "main": "flp-keeper.mjs",
+  "dependencies": {
+    "@coral-xyz/anchor": "^0.30.1",
+    "@meteora-ag/cp-amm-sdk": "^1.0.0",
+    "@meteora-ag/dynamic-bonding-curve-sdk": "^1.5.0",
+    "@solana/spl-token": "^0.4.9",
+    "@solana/web3.js": "^1.98.0"
+  }
+}
