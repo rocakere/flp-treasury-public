@@ -5,7 +5,7 @@ use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_interface::{self, Burn, Mint, TokenAccount, TokenInterface};
 use solana_keccak_hasher::hashv;
 
-declare_id!("HC1tsAyxoFKbtP1J4zXqHFHyC6QZkLYw4MVPAqp7Nzy4");
+declare_id!("CcCALrx4pQTRBLAjssUXYrDV65qiyU7kZFLyJm7HGkdC");
 
 /// The DAMM SDK builds `solana_instruction::Instruction`; convert into the exact
 /// `anchor_lang::solana_program::instruction::Instruction` anchor passes to `invoke_signed`,
@@ -59,6 +59,10 @@ pub const LIQUIDITY_VAULT_SIDE: u64 = 5000; // 50% of the slice, in bps of the s
 pub const DBC_PROGRAM: Pubkey = pubkey!("dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN");
 /// The single pool authority the DBC program expects on every curve instruction.
 pub const DBC_POOL_AUTHORITY: Pubkey = pubkey!("FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM");
+/// Canonical DAMM v2 customizable migration config and WSOL mint. Sub-token pools are
+/// accepted only at the PDA derived from this config and the ordered mint pair.
+pub const DAMM_MIGRATION_CONFIG: Pubkey = pubkey!("A8gMrEPJkacWkcb3DGwtJwTe16HktSEfvwtuDh2MCtck");
+pub const WSOL_MINT: Pubkey = pubkey!("So11111111111111111111111111111111111111112");
 /// `claim_trading_fee` discriminator: collects the feeClaimer / creator share of a curve's
 /// trading fee. The Meteora protocol's own 20% never lands here.
 pub const DBC_CLAIM_TRADING_FEE_DISC: [u8; 8] = [8, 236, 89, 49, 152, 125, 177, 81];
@@ -82,6 +86,8 @@ pub mod flp_treasury {
         dev_vest_start: i64,
         dev_vest_total: u64,
         ops_dest: Pubkey,
+        launch_dbc_config: Pubkey,
+        dividend_authority: Pubkey,
     ) -> Result<()> {
         // One-shot setup, so the caller has to be honest: reject a default/aliased mint,
         // a default distributor and any AMM other than the canonical DAMM v2 program.
@@ -97,6 +103,8 @@ pub mod flp_treasury {
         require!(dev_vest_start > 0, FlpError::BadConfig);
         require!(dev_vest_total > 0, FlpError::BadConfig);
         require!(ops_dest != Pubkey::default(), FlpError::BadConfig);
+        require!(launch_dbc_config != Pubkey::default(), FlpError::BadConfig);
+        require!(dividend_authority != Pubkey::default(), FlpError::BadConfig);
         // A hostile caller must not point the treasury at a fake AMM. The `dev-amm`
         // feature relaxes this only for local mock deployments and is never on for a
         // deployable build.
@@ -132,11 +140,12 @@ pub mod flp_treasury {
         // 主网风险（先 renounce 后 init 被抢跑）靠运行顺序消解：④ runbook 强制"先 init 再 renounce"，
         // 且 init 前断言 upgrade authority 非 None（见审计 A18）。本地回归依赖 tag==0 预加载，故保留。
         require!(tag == 0 || tag == 1, FlpError::Unauthorized);
-        // 租金常量与链上 rent sysvar 对齐：租金一旦调整，init 直接失败（fail-closed），
-        // 而不是让硬编码常量静默错分 / 错扣 WSOL 往返租金。
+        // 租金常量按主网值硬编码；用 >= 而非 ==：常量必须覆盖链上实际租金（租金上调时
+        // init 直接失败，fail-closed），但允许租金更便宜的集群（devnet）超额出资——
+        // 超额部分在关账户时全额退回，不会错分。主网两值相等，行为不变。
         let rent = anchor_lang::solana_program::rent::Rent::get()?;
-        require!(RENT_MIN_LAMPORTS == rent.minimum_balance(0), FlpError::BadConfig);
-        require!(WSOL_ATA_RENT == rent.minimum_balance(165), FlpError::BadConfig);
+        require!(RENT_MIN_LAMPORTS >= rent.minimum_balance(0), FlpError::BadConfig);
+        require!(WSOL_ATA_RENT >= rent.minimum_balance(165), FlpError::BadConfig);
         // Fool-proof the one irreversible number: the dev allocation must be exactly 5% of the
         // mint's live supply (supply / 20), so a mis-scaled mainnet init can never land.
         require!(
@@ -242,7 +251,6 @@ pub mod flp_treasury {
         config.ops_vault_bump = ctx.bumps.ops_vault;
         config.liq_vault_bump = ctx.bumps.liq_vault;
         config.dividend_round = 0;
-        config.fair_added_to_pools = 0;
         config.total_dividends = 0;
         config.total_burned = 0;
         config.dividend_outstanding = 0;
@@ -253,6 +261,11 @@ pub mod flp_treasury {
         config.ops_dest = ops_dest;
         config.dbc_config = Pubkey::default();
         config.dbc_pool = Pubkey::default();
+        config.launch_dbc_config = launch_dbc_config;
+        ctx.accounts.dividend_auth.set_inner(DividendAuth {
+            authority: dividend_authority,
+            bump: ctx.bumps.dividend_auth,
+        });
         // Defaults are the mainnet 20 SOL floors; the distributor lowers them on Devnet
         // via the two setter instructions right after init.
         config.liq_topup_threshold = LIQ_TOPUP_THRESHOLD_LAMPORTS;
@@ -260,12 +273,20 @@ pub mod flp_treasury {
         Ok(())
     }
 
-    /// 记录一次协议发币：累计发币数量与曲线募集额（供前端「已发币总量」读取）。
-    pub fn record_launch(ctx: Context<RecordLaunch>, raised_lamports: u64) -> Result<()> {
-        require!(
-            ctx.accounts.authority.key() == ctx.accounts.config.distributor,
-            FlpError::Unauthorized
-        );
+    /// Record each launched mint once. The raised amount is read from the already pinned
+    /// DBC pool, never supplied by the keeper, and the receipt PDA prevents double counting.
+    pub fn record_launch(ctx: Context<RecordLaunch>) -> Result<()> {
+        let pool_data = ctx.accounts.dbc_pool.try_borrow_data()?;
+        // PoolState: volatility_tracker(129), config/creator/base_mint/base_vault/
+        // PoolState: volatility_tracker(64), then config/creator/base_mint/base_vault/
+        // quote_vault (5*32), base_reserve(u64), quote_reserve(u64). Including the
+        // 8-byte account discriminator: 8 + 64 + 5*32 + 8 = 240.
+        let raised_lamports = read_u64le(&pool_data, DBC_POOL_QUOTE_RESERVE_OFFSET)?;
+        drop(pool_data);
+        ctx.accounts.launch_receipt.set_inner(LaunchReceipt {
+            mint: ctx.accounts.mint.key(),
+            bump: ctx.bumps.launch_receipt,
+        });
         let stats = &mut ctx.accounts.stats;
         stats.total_launched = stats
             .total_launched
@@ -295,10 +316,10 @@ pub mod flp_treasury {
         let vault_lamports = ctx.accounts.dividend_vault.to_account_info().lamports();
         // Unclaimed shares from earlier rounds stay in the vault, so a new round must not
         // promise them again: trace everything already promised but not yet claimed.
-        require!(
-            vault_lamports >= amount + config.dividend_outstanding,
-            FlpError::InsufficientVault
-        );
+        let required_vault = amount
+            .checked_add(config.dividend_outstanding)
+            .ok_or(FlpError::MathOverflow)?;
+        require!(vault_lamports >= required_vault, FlpError::InsufficientVault);
         // The threshold is a floor, not a schedule: nobody can post a round early just to
         // grab the snapshot.
         require!(
@@ -334,6 +355,9 @@ pub mod flp_treasury {
 
         let leaf = dividend_leaf(round_state.round, ctx.accounts.claimant.key(), amount);
         require!(verify_proof(&proof, round_state.root, leaf), FlpError::BadProof);
+        ctx.accounts.claim_record.round = round_state.round;
+        ctx.accounts.claim_record.claimant = ctx.accounts.claimant.key();
+        ctx.accounts.claim_record.claimed = amount;
 
         // Direct lamport move: the vault is owned by this program, so a System CPI cannot
         // debit it. Same-endpoint credit to the claimant is always allowed.
@@ -593,14 +617,16 @@ pub mod flp_treasury {
         min_fair_out: u64,
     ) -> Result<()> {
         require!(liquidity_delta > 0 && sol_amount > 0, FlpError::NothingToSplit);
-        // Cap in base units, derived from the mint's decimals (9 on Solana by default).
-        let cap = FAIR_ADD_CAP_TOKENS
-            .checked_mul(
-                10u64
-                    .checked_pow(ctx.accounts.fair_mint.decimals as u32)
-                    .ok_or(FlpError::MathOverflow)?
-            )
+        let required_buffer = ctx
+            .accounts
+            .config
+            .liq_topup_threshold
+            .checked_add(sol_amount)
             .ok_or(FlpError::MathOverflow)?;
+        require!(
+            ctx.accounts.sol_buffer.lamports() >= required_buffer,
+            FlpError::BelowLiqTopupThreshold
+        );
 
         // 0. `split_fees` parks the token side of the liquidity slice in the liquidity
         //    vault's own ATA; merge it into the config-owned pair ATA before adding.
@@ -625,24 +651,11 @@ pub mod flp_treasury {
         // 0b. Drain of the liquidity vault's SOL into sol_buffer happens at the END of this
         //     instruction (after every CPI): CPIs refresh liq_vault's lamports from the runtime,
         //     so a direct rebalance done here would be clobbered and break balance conservation.
-        let vault_lamports = ctx.accounts.sol_buffer.to_account_info().lamports();
-        require!(
-            vault_lamports >= ctx.accounts.config.liq_topup_threshold + sol_amount,
-            FlpError::BelowTopupThreshold
-        );
         // Half of the slice is spent buying FAIR, half is kept as SOL, so the top-up lands
         // as a FAIR + SOL pair. The 50/50 is a const; when it runs is decided off-chain.
         let buy_part = ((sol_amount as u128) * (LIQUIDITY_VAULT_SIDE as u128) / 10_000u128) as u64;
         let keep_part = sol_amount.checked_sub(buy_part).ok_or(FlpError::MathOverflow)?;
         require!(buy_part > 0 && keep_part > 0, FlpError::NothingToSplit);
-
-        // 5亿 FAIR hard cap on the cumulative FAIR that has gone into the pool. Once the cap
-        // is reached this instruction rejects outright; the keeper then calls `sweep_liquidity`
-        // to route the bucket's SOL to dividends and its FAIR to operations instead of buying.
-        require!(
-            ctx.accounts.config.fair_added_to_pools < cap,
-            FlpError::CapReached
-        );
 
         let signer: &[&[u8]] = &[CONFIG_SEED, &[ctx.bumps.config]];
 
@@ -797,7 +810,6 @@ pub mod flp_treasury {
         )?;
 
         // 3. add liquidity: FAIR from the pair reserve, WSOL from the wrapped top-up.
-        let fair_before = ctx.accounts.pair_ata.amount;
         let add_ix = meteora_damm_rust_sdk::instructions::AddLiquidity {
             pool: ctx.accounts.pool.key(),
             position: ctx.accounts.position.key(),
@@ -839,19 +851,6 @@ pub mod flp_treasury {
             ],
             &[signer],
         )?;
-        ctx.accounts.pair_ata.reload()?;
-        let fair_used = fair_before
-            .checked_sub(ctx.accounts.pair_ata.amount)
-            .ok_or(FlpError::MathOverflow)?;
-        let total = ctx
-            .accounts
-            .config
-            .fair_added_to_pools
-            .checked_add(fair_used)
-            .ok_or(FlpError::MathOverflow)?;
-        require!(total <= cap, FlpError::CapReached);
-        ctx.accounts.config.fair_added_to_pools = total;
-
         // 4. lock the whole thing, permanently.
         let lock_ix = meteora_damm_rust_sdk::instructions::PermanentLockPosition {
             pool: ctx.accounts.pool.key(),
@@ -893,84 +892,15 @@ pub mod flp_treasury {
         Ok(())
     }
 
-    /// Post-cap cleanup of the liquidity bucket (decision A1). Once 500M FAIR has been added
-    /// to pools, `auto_add_liquidity` rejects and the keeper calls this instead. It stops buying
-    /// FAIR and gives every remaining asset an exit — nothing stays locked in the bucket:
-    ///   * all SOL above the rent floor in `liq_vault` → `dividend_vault` (收多少转多少);
-    ///   * all FAIR in the bucket's own ATA and the config pair ATA → the operations wallet ATA.
-    /// FAIR cannot be burned (the mint authority is renounced) and cannot go to the lamport-only
-    /// dividend vault, so operations is its only movable exit. Distributor-gated; the keeper
-    /// decides when (at cap). Both vaults are program-owned, so SOL moves by direct lamport
-    /// rebalance and FAIR by signed Token-2022 transfer.
-    pub fn sweep_liquidity(ctx: Context<SweepLiquidity>) -> Result<()> {
-        let fair_decimals = ctx.accounts.fair_mint.decimals;
-        let lv_bump = [ctx.accounts.config.liq_vault_bump];
-        let cfg_bump = [ctx.bumps.config];
-        // FAIR side 1: the liquidity bucket's own ATA (authority = liq_vault).
-        if ctx.accounts.liq_pair_ata.amount > 0 {
-            token_interface::transfer_checked(
-                CpiContext::new_with_signer(
-                    ctx.accounts.fair_token_program.to_account_info(),
-                    token_interface::TransferChecked {
-                        from: ctx.accounts.liq_pair_ata.to_account_info(),
-                        mint: ctx.accounts.fair_mint.to_account_info(),
-                        to: ctx.accounts.ops_ata.to_account_info(),
-                        authority: ctx.accounts.liq_vault.to_account_info(),
-                    },
-                    &[&[LIQ_VAULT_SEED, &lv_bump]],
-                ),
-                ctx.accounts.liq_pair_ata.amount,
-                fair_decimals,
-            )?;
-        }
-        // FAIR side 2: the config-owned pair reserve (authority = config PDA).
-        if ctx.accounts.pair_ata.amount > 0 {
-            token_interface::transfer_checked(
-                CpiContext::new_with_signer(
-                    ctx.accounts.fair_token_program.to_account_info(),
-                    token_interface::TransferChecked {
-                        from: ctx.accounts.pair_ata.to_account_info(),
-                        mint: ctx.accounts.fair_mint.to_account_info(),
-                        to: ctx.accounts.ops_ata.to_account_info(),
-                        authority: ctx.accounts.config.to_account_info(),
-                    },
-                    &[&[CONFIG_SEED, &cfg_bump]],
-                ),
-                ctx.accounts.pair_ata.amount,
-                fair_decimals,
-            )?;
-        }
-        // SOL: liq_vault -> dividend_vault, keeping the bucket's rent floor alive.
-        // 必须放在所有 CPI 之后：CPI 会用运行时余额刷新 liq_vault，先改 lamports 会被冲掉导致余额不守恒。
-        let liq = ctx.accounts.liq_vault.to_account_info();
-        let drain = liq.lamports().saturating_sub(RENT_MIN_LAMPORTS);
-        if drain > 0 {
-            **liq.try_borrow_mut_lamports()? -= drain;
-            **ctx.accounts.dividend_vault.to_account_info().try_borrow_mut_lamports()? += drain;
-        }
-        Ok(())
-    }
-
-    /// Register a launched token. Fixes its 0.5% transfer tax split (85 / 10 / 5) and who
-    /// receives the 85% leg: `tax_dest = 0` → creator wallet, `1` → FAIR liquidity vault
-    /// (public-good projects can waive their own income entirely).
-    pub fn init_token_config(
-        ctx: Context<InitTokenConfig>,
-        tax_dest: u8,
-        fee_bps: u16,
-        max_fee: u64,
-    ) -> Result<()> {
-        require!(tax_dest <= 1, FlpError::BadTaxDest);
+    /// Register a launched token and permanently select where its 85% SOL fee leg goes:
+    /// 0 = creator wallet, 1 = FAIR liquidity vault, 2 = one-shot program-owned FeeRoute.
+    /// No transfer-tax fields remain: fees accrue only on DBC / DAMM quote-side swaps.
+    pub fn init_token_config(ctx: Context<InitTokenConfig>, tax_dest: u8) -> Result<()> {
+        require!(tax_dest <= 2, FlpError::BadTaxDest);
         let c = &mut ctx.accounts.token_config;
         c.mint = ctx.accounts.mint.key();
         c.creator = ctx.accounts.creator.key();
         c.tax_dest = tax_dest;
-        c.fee_bps = fee_bps;
-        c.max_fee = max_fee;
-        c.settled = 0;
-        c.to_creator = 0;
-        c.to_buyback = 0;
-        c.to_liquidity = 0;
         c.pool = Pubkey::default();
         c.dbc_config = Pubkey::default();
         c.dbc_pool = Pubkey::default();
@@ -994,14 +924,13 @@ pub mod flp_treasury {
         );
         require_keys_eq!(ctx.accounts.dbc_config.key(), dbc_config, FlpError::BadConfig);
         require_keys_eq!(ctx.accounts.dbc_pool.key(), dbc_pool, FlpError::BadConfig);
-        require!(
-            ctx.accounts.dbc_config.owner == &DBC_PROGRAM,
-            FlpError::BadConfig
-        );
-        require!(
-            ctx.accounts.dbc_pool.owner == &DBC_PROGRAM,
-            FlpError::BadConfig
-        );
+        require_keys_eq!(dbc_config, ctx.accounts.config.launch_dbc_config, FlpError::BadConfig);
+        validate_dbc_curve(
+            &ctx.accounts.dbc_config,
+            &ctx.accounts.dbc_pool,
+            &ctx.accounts.token_config.mint,
+            &ctx.accounts.token_config.key(),
+        )?;
         let tc = &mut ctx.accounts.token_config;
         require!(tc.dbc_pool == Pubkey::default(), FlpError::BadConfig);
         tc.dbc_config = dbc_config;
@@ -1019,12 +948,13 @@ pub mod flp_treasury {
             ctx.accounts.config.distributor,
             FlpError::Unauthorized
         );
+        validate_damm_pool(
+            &ctx.accounts.config,
+            &ctx.accounts.token_config,
+            &ctx.accounts.pool,
+        )?;
         let tc = &mut ctx.accounts.token_config;
         require!(tc.pool == Pubkey::default(), FlpError::BadConfig);
-        require!(
-            ctx.accounts.pool.owner == &ctx.accounts.damm_program.key(),
-            FlpError::BadConfig
-        );
         tc.pool = ctx.accounts.pool.key();
         Ok(())
     }
@@ -1044,30 +974,17 @@ pub mod flp_treasury {
     /// pool whose creator is still a wallet can never pay this config, and binding it would
     /// only burn the one-shot slot. Rebinding is impossible, so the checks are strict.
     pub fn bind_token_curve(ctx: Context<BindTokenCurve>) -> Result<()> {
-        require!(ctx.accounts.dbc_config.owner == &DBC_PROGRAM, FlpError::BadConfig);
-        require!(ctx.accounts.dbc_pool.owner == &DBC_PROGRAM, FlpError::BadConfig);
-        let tc_key = ctx.accounts.token_config.key();
-        let mint_key = ctx.accounts.token_config.mint;
-        let data = ctx.accounts.dbc_pool.try_borrow_data()?;
-        // 偏移护栏：账户必须长到能容纳最远字段，升级/仿冒短账户直接 fail-closed。
-        require!(data.len() >= DBC_POOL_BASE_MINT_OFFSET + 32, FlpError::BadConfig);
         require_keys_eq!(
-            pubkey_at(&data, DBC_POOL_CONFIG_OFFSET)?,
             ctx.accounts.dbc_config.key(),
+            ctx.accounts.config.launch_dbc_config,
             FlpError::BadConfig
         );
-        require_keys_eq!(
-            pubkey_at(&data, DBC_POOL_BASE_MINT_OFFSET)?,
-            mint_key,
-            FlpError::BadConfig
-        );
-        require_keys_eq!(
-            pubkey_at(&data, DBC_POOL_CREATOR_OFFSET)?,
-            tc_key,
-            FlpError::BadConfig
-        );
-        drop(data);
-
+        validate_dbc_curve(
+            &ctx.accounts.dbc_config,
+            &ctx.accounts.dbc_pool,
+            &ctx.accounts.token_config.mint,
+            &ctx.accounts.token_config.key(),
+        )?;
         let tc = &mut ctx.accounts.token_config;
         require!(tc.dbc_pool == Pubkey::default(), FlpError::BadConfig);
         tc.dbc_config = ctx.accounts.dbc_config.key();
@@ -1084,31 +1001,12 @@ pub mod flp_treasury {
     /// token's mint. Also requires the curve to be bound first, so `pool` never points at
     /// an AMM that the curve never fed.
     pub fn bind_token_pool(ctx: Context<BindTokenPool>) -> Result<()> {
-        require_keys_eq!(
-            ctx.accounts.damm_program.key(),
-            ctx.accounts.config.cp_amm_program,
-            FlpError::BadConfig
-        );
-        require_keys_eq!(
-            *ctx.accounts.pool.owner,
-            ctx.accounts.damm_program.key(),
-            FlpError::BadConfig
-        );
-        let mint_key = ctx.accounts.token_config.mint;
-        let has_curve = ctx.accounts.token_config.dbc_pool != Pubkey::default();
-        let print_now = ctx.accounts.token_config.pool;
-        let data = ctx.accounts.pool.try_borrow_data()?;
-        // 偏移护栏：账户必须长到能容纳 token_a_mint 字段，升级/仿冒短账户直接 fail-closed。
-        require!(data.len() >= DAMM_POOL_TOKEN_A_MINT_OFFSET + 32, FlpError::BadConfig);
-        require_keys_eq!(
-            pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFFSET)?,
-            mint_key,
-            FlpError::BadConfig
-        );
-        drop(data);
-
-        require!(has_curve, FlpError::BadConfig);
-        require!(print_now == Pubkey::default(), FlpError::BadConfig);
+        validate_damm_pool(
+            &ctx.accounts.config,
+            &ctx.accounts.token_config,
+            &ctx.accounts.pool,
+        )?;
+        require!(ctx.accounts.token_config.pool == Pubkey::default(), FlpError::BadConfig);
         let tc = &mut ctx.accounts.token_config;
         tc.pool = ctx.accounts.pool.key();
         Ok(())
@@ -1128,6 +1026,7 @@ pub mod flp_treasury {
             ctx.accounts.config.distributor,
             FlpError::Unauthorized
         );
+        let config_key = ctx.accounts.config.key();
         let c = &mut ctx.accounts.config;
         require!(
             c.dbc_config == Pubkey::default() && c.dbc_pool == Pubkey::default(),
@@ -1135,11 +1034,12 @@ pub mod flp_treasury {
         );
         require_keys_eq!(dbc_config, ctx.accounts.dbc_config.key(), FlpError::BadConfig);
         require_keys_eq!(dbc_pool, ctx.accounts.dbc_pool.key(), FlpError::BadConfig);
-        require!(
-            ctx.accounts.dbc_config.owner == &DBC_PROGRAM,
-            FlpError::BadConfig
-        );
-        require!(ctx.accounts.dbc_pool.owner == &DBC_PROGRAM, FlpError::BadConfig);
+        validate_dbc_curve(
+            &ctx.accounts.dbc_config,
+            &ctx.accounts.dbc_pool,
+            &c.fair_mint,
+            &config_key,
+        )?;
         c.dbc_config = dbc_config;
         c.dbc_pool = dbc_pool;
         Ok(())
@@ -1723,6 +1623,8 @@ pub mod flp_treasury {
             FlpError::BadConfig
         );
         require!(ctx.accounts.dest.lamports() >= RENT_MIN_LAMPORTS, FlpError::BadConfig);
+        require!(!ctx.accounts.dest.executable, FlpError::BadConfig);
+        require!(!ctx.accounts.dest.data_is_empty(), FlpError::BadConfig);
         let fr = &mut ctx.accounts.fee_route;
         fr.mint = ctx.accounts.token_config.mint;
         fr.dest = dest;
@@ -1754,16 +1656,6 @@ pub mod flp_treasury {
         Ok(())
     }
 
-    /// Create the dividend-signing authority PDA (decision A2). Distributor-only, one shot.
-    /// On Devnet this is a generated test key; on mainnet init it with the Ledger address.
-    pub fn init_dividend_auth(ctx: Context<InitDividendAuth>, authority: Pubkey) -> Result<()> {
-        require!(authority != Pubkey::default(), FlpError::BadConfig);
-        let da = &mut ctx.accounts.dividend_auth;
-        da.authority = authority;
-        da.bump = ctx.bumps.dividend_auth;
-        Ok(())
-    }
-
     /// Rotate the dividend-signing authority (cold wallet → multisig). Only the CURRENT
     /// authority signs, so custody can never be seized by a third party. Repeatable.
     pub fn set_dividend_auth(ctx: Context<SetDividendAuth>, new_authority: Pubkey) -> Result<()> {
@@ -1790,15 +1682,13 @@ pub const DIVIDEND_AUTH_SEED: &[u8] = b"dividend_auth";
 pub const SOL_BUFFER_SEED: &[u8] = b"sol_buffer";
 /// Platform-wide launch counter, read by the site for "tokens launched".
 pub const STATS_SEED: &[u8] = b"stats";
+pub const LAUNCH_RECEIPT_SEED: &[u8] = b"launch_receipt";
 /// 20 SOL floor for a dividend round — set deliberately low so the feature actually fires.
 pub const DIVIDEND_THRESHOLD_LAMPORTS: u64 = 20 * 1_000_000_000;
-/// Hard ceiling on a single dividend round: 200 SOL. The floor stays the adjustable
-/// `dividend_threshold` (20 SOL on mainnet), so a round is bounded to 20–200 SOL there.
+/// Hard ceiling on a single dividend round: 200 SOL.
 pub const DIVIDEND_MAX_LAMPORTS: u64 = 200 * 1_000_000_000;
-/// Hard cap on FAIR ever added to pools: 500,000,000 (half of supply), counted across
-/// every top-up in `config.fair_added_to_pools`.
-pub const FAIR_ADD_CAP_TOKENS: u64 = 500_000_000; // 500M FAIR, converted with the mint's decimals
-/// 20 SOL is also the top-up floor: below it a new position would not move the book.
+/// Minimum sol_buffer balance retained below the amount used by auto_add_liquidity.
+/// There is deliberately no aggregate FAIR add-cap and no post-cap sweep instruction.
 pub const LIQ_TOPUP_THRESHOLD_LAMPORTS: u64 = 20 * 1_000_000_000;
 /// Rent-exempt minimum for a zero-data account; keeps the vaults alive at 0 balance.
 pub const RENT_MIN_LAMPORTS: u64 = 890_880;
@@ -1829,9 +1719,11 @@ pub const CP_AMM_PROGRAM_ID: Pubkey =
 const DBC_POOL_CONFIG_OFFSET: usize = 72;
 const DBC_POOL_CREATOR_OFFSET: usize = 104;
 const DBC_POOL_BASE_MINT_OFFSET: usize = 136;
+const DBC_POOL_QUOTE_RESERVE_OFFSET: usize = 240;
 /// Byte offset of `token_a_mint` inside a DAMM v2 `Pool` account. Mirrors the SDK's
 /// `POOL_TOKEN_A_MINT_OFFSET`; checked against the live pools the same way.
 const DAMM_POOL_TOKEN_A_MINT_OFFSET: usize = 168;
+const DAMM_POOL_COLLECT_FEE_MODE_OFFSET: usize = 484;
 
 /// Read a `Pubkey` out of raw account data at a fixed offset, failing closed when the
 /// account is shorter than the field (an upgraded or impostor account must never bind).
@@ -1848,16 +1740,6 @@ pub struct TokenConfig {
     pub creator: Pubkey,
     /// 0 = 85% to the creator, 1 = 85% waived into the FAIR liquidity vault.
     pub tax_dest: u8,
-    /// Transfer fee this mint was created with. `settle_token_tax` never rewrites it
-    /// (Token-2022 applies fee changes only from the next epoch).
-    pub fee_bps: u16,
-    pub max_fee: u64,
-    pub settled: u64,
-    pub to_creator: u64,
-    pub to_buyback: u64,
-    pub to_liquidity: u64,
-    /// SOL parked from the buyback bucket, waiting to be swapped into FAIR and burned.
-    pub buyback_sol: u64,
     /// The DAMM v2 pool this token was migrated into. `Pubkey::default` until
     /// `set_token_pool` writes it (distributor only, one shot). Every keeper that sells a
     /// bucket of this token reads the pool from here, never from the caller, so a caller
@@ -1883,7 +1765,6 @@ pub struct Config {
     pub ops_vault_bump: u8,
     pub liq_vault_bump: u8,
     pub dividend_round: u64,
-    pub fair_added_to_pools: u64,
     pub total_dividends: u64,
     pub total_burned: u64,
     /// Lamports already promised by posted rounds but not yet claimed. A new round can
@@ -1904,6 +1785,8 @@ pub struct Config {
     pub dbc_config: Pubkey,
     /// The DBC pool (bonding curve) of the mother coin. Same one-shot lock as `dbc_config`.
     pub dbc_pool: Pubkey,
+    /// The only DBC template accepted for subsequently launched sub-tokens.
+    pub launch_dbc_config: Pubkey,
     /// Minimum `sol_buffer` balance (lamports) before `auto_add_liquidity` may fire.
     /// Parameterised (decision 3): Devnet runs a small threshold, mainnet sets 20 SOL.
     /// Adjustable by the distributor via `set_liq_topup_threshold`.
@@ -1954,6 +1837,13 @@ pub struct PlatformStats {
 
 #[account]
 #[derive(InitSpace)]
+pub struct LaunchReceipt {
+    pub mint: Pubkey,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
 pub struct DividendRound {
     pub round: u64,
     pub root: [u8; 32],
@@ -1981,6 +1871,8 @@ pub struct InitializeConfig<'info> {
     pub config: Account<'info, Config>,
     #[account(init, payer = payer, space = 8 + PlatformStats::INIT_SPACE, seeds = [STATS_SEED], bump)]
     pub stats: Account<'info, PlatformStats>,
+    #[account(init, payer = payer, space = 8 + DividendAuth::INIT_SPACE, seeds = [DIVIDEND_AUTH_SEED], bump)]
+    pub dividend_auth: Account<'info, DividendAuth>,
     /// CHECK: lamport-only vault, created here.
     #[account(mut, seeds = [DIVIDEND_VAULT_SEED], bump)]
     pub dividend_vault: UncheckedAccount<'info>,
@@ -2010,7 +1902,23 @@ pub struct RecordLaunch<'info> {
     pub config: Account<'info, Config>,
     #[account(mut, seeds = [STATS_SEED], bump)]
     pub stats: Account<'info, PlatformStats>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        seeds = [TOKEN_CFG_SEED, mint.key().as_ref()], bump = token_config.bump,
+        constraint = token_config.mint == mint.key() && token_config.dbc_pool != Pubkey::default() @ FlpError::BadConfig
+    )]
+    pub token_config: Account<'info, TokenConfig>,
+    /// CHECK: pinned curve, owner and address verified here; quote_reserve is read in the handler.
+    #[account(owner = DBC_PROGRAM, address = token_config.dbc_pool)]
+    pub dbc_pool: UncheckedAccount<'info>,
+    #[account(
+        init, payer = authority, space = 8 + LaunchReceipt::INIT_SPACE,
+        seeds = [LAUNCH_RECEIPT_SEED, mint.key().as_ref()], bump
+    )]
+    pub launch_receipt: Account<'info, LaunchReceipt>,
+    #[account(mut, address = config.distributor @ FlpError::Unauthorized)]
     pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -2060,6 +1968,8 @@ pub struct SetTokenPool<'info> {
 /// No signer at all: the four facts checked in the handler are the whole authorisation.
 #[derive(Accounts)]
 pub struct BindTokenCurve<'info> {
+    #[account(seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
     pub mint: InterfaceAccount<'info, Mint>,
     #[account(
         mut,
@@ -2352,25 +2262,6 @@ pub struct PostDividendRoot<'info> {
 }
 
 #[derive(Accounts)]
-pub struct InitDividendAuth<'info> {
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    #[account(seeds = [CONFIG_SEED], bump)]
-    pub config: Account<'info, Config>,
-    #[account(address = config.distributor)]
-    pub distributor: Signer<'info>,
-    #[account(
-        init,
-        payer = payer,
-        space = 8 + DividendAuth::INIT_SPACE,
-        seeds = [DIVIDEND_AUTH_SEED],
-        bump
-    )]
-    pub dividend_auth: Account<'info, DividendAuth>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
 pub struct SetDividendAuth<'info> {
     #[account(mut, seeds = [DIVIDEND_AUTH_SEED], bump = dividend_auth.bump)]
     pub dividend_auth: Account<'info, DividendAuth>,
@@ -2406,6 +2297,8 @@ pub struct ClaimDividend<'info> {
 pub struct ClaimDevVested<'info> {
     #[account(mut, seeds = [CONFIG_SEED], bump)]
     pub config: Account<'info, Config>,
+    #[account(mut)]
+    pub payer: Signer<'info>,
     #[account(mut, address = config.fair_mint)]
     pub fair_mint: InterfaceAccount<'info, Mint>,
     /// CHECK: lamport-only FAIR dev allocation vault.
@@ -2418,14 +2311,21 @@ pub struct ClaimDevVested<'info> {
         associated_token::token_program = token_program
     )]
     pub dev_ata: InterfaceAccount<'info, TokenAccount>,
-    /// Pinned to the beneficiary recorded at init: the release can never be redirected.
+    /// CHECK: only used as the immutable ATA owner; must match Config.
+    #[account(address = config.dev_beneficiary)]
+    pub dev_beneficiary: UncheckedAccount<'info>,
+    /// Created automatically for the immutable beneficiary; the caller only pays rent.
     #[account(
-        mut,
-        token::mint = fair_mint,
-        token::authority = config.dev_beneficiary
+        init_if_needed,
+        payer = payer,
+        associated_token::mint = fair_mint,
+        associated_token::authority = dev_beneficiary,
+        associated_token::token_program = token_program
     )]
     pub beneficiary_ata: InterfaceAccount<'info, TokenAccount>,
     pub token_program: Interface<'info, TokenInterface>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -2583,32 +2483,67 @@ pub struct AutoAddLiquidity<'info> {
     pub system_program: Program<'info, System>,
 }
 
-#[derive(Accounts)]
-pub struct SweepLiquidity<'info> {
-    #[account(mut)]
-    pub payer: Signer<'info>,
-    /// Only the distributor (keeper) may run the post-cap cleanup.
-    #[account(address = config.distributor)]
-    pub distributor: Signer<'info>,
-    #[account(mut, seeds = [CONFIG_SEED], bump)]
-    pub config: Account<'info, Config>,
-    pub fair_mint: InterfaceAccount<'info, Mint>,
-    /// CHECK: liquidity vault PDA whose SOL is swept to dividends.
-    #[account(mut, seeds = [LIQ_VAULT_SEED], bump = config.liq_vault_bump)]
-    pub liq_vault: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = fair_mint, associated_token::authority = liq_vault, associated_token::token_program = fair_token_program)]
-    pub liq_pair_ata: InterfaceAccount<'info, TokenAccount>,
-    #[account(mut, token::mint = fair_mint, token::authority = config)]
-    pub pair_ata: InterfaceAccount<'info, TokenAccount>,
-    /// CHECK: lamport-only dividend vault, receives the swept SOL.
-    #[account(mut, seeds = [DIVIDEND_VAULT_SEED], bump = config.dividend_vault_bump)]
-    pub dividend_vault: UncheckedAccount<'info>,
-    /// CHECK: operations wallet, must equal config.ops_dest; receives the swept FAIR.
-    #[account(address = config.ops_dest)]
-    pub ops_dest: UncheckedAccount<'info>,
-    #[account(mut, associated_token::mint = fair_mint, associated_token::authority = ops_dest, associated_token::token_program = fair_token_program)]
-    pub ops_ata: InterfaceAccount<'info, TokenAccount>,
-    pub fair_token_program: Interface<'info, TokenInterface>,
+// ---------------------------------------------------------------- validation helpers
+
+fn validate_dbc_curve(
+    dbc_config: &UncheckedAccount,
+    dbc_pool: &UncheckedAccount,
+    expected_mint: &Pubkey,
+    expected_creator: &Pubkey,
+) -> Result<()> {
+    require!(dbc_config.owner == &DBC_PROGRAM, FlpError::BadConfig);
+    require!(dbc_pool.owner == &DBC_PROGRAM, FlpError::BadConfig);
+    // Meteora getFirstKey/getSecondKey: descending raw-byte order.
+    let (first, second) = if WSOL_MINT.as_ref() > expected_mint.as_ref() {
+        (WSOL_MINT, *expected_mint)
+    } else {
+        (*expected_mint, WSOL_MINT)
+    };
+    let (expected_pool, _) = Pubkey::find_program_address(
+        &[b"pool", dbc_config.key().as_ref(), first.as_ref(), second.as_ref()],
+        &DBC_PROGRAM,
+    );
+    require_keys_eq!(dbc_pool.key(), expected_pool, FlpError::BadConfig);
+    let data = dbc_pool.try_borrow_data()?;
+    require!(data.len() >= DBC_POOL_BASE_MINT_OFFSET + 32, FlpError::BadConfig);
+    require_keys_eq!(pubkey_at(&data, DBC_POOL_CONFIG_OFFSET)?, dbc_config.key(), FlpError::BadConfig);
+    require_keys_eq!(pubkey_at(&data, DBC_POOL_BASE_MINT_OFFSET)?, *expected_mint, FlpError::BadConfig);
+    require_keys_eq!(pubkey_at(&data, DBC_POOL_CREATOR_OFFSET)?, *expected_creator, FlpError::BadConfig);
+    Ok(())
+}
+
+fn validate_damm_pool(
+    config: &Account<Config>,
+    token_config: &Account<TokenConfig>,
+    pool: &UncheckedAccount,
+) -> Result<()> {
+    require!(token_config.dbc_pool != Pubkey::default(), FlpError::BadConfig);
+    require!(pool.owner == &config.cp_amm_program, FlpError::BadConfig);
+    let (first, second) = if token_config.mint.as_ref() > WSOL_MINT.as_ref() {
+        (token_config.mint, WSOL_MINT)
+    } else {
+        (WSOL_MINT, token_config.mint)
+    };
+    let (expected_pool, _) = Pubkey::find_program_address(
+        &[b"pool", DAMM_MIGRATION_CONFIG.as_ref(), first.as_ref(), second.as_ref()],
+        &config.cp_amm_program,
+    );
+    require_keys_eq!(pool.key(), expected_pool, FlpError::BadConfig);
+    let data = pool.try_borrow_data()?;
+    require!(data.len() > DAMM_POOL_COLLECT_FEE_MODE_OFFSET, FlpError::BadConfig);
+    require_keys_eq!(pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFFSET)?, token_config.mint, FlpError::BadConfig);
+    require_keys_eq!(pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFFSET + 32)?, WSOL_MINT, FlpError::BadConfig);
+    require!(data[DAMM_POOL_COLLECT_FEE_MODE_OFFSET] == 1, FlpError::BadConfig); // OnlyB / WSOL
+    Ok(())
+}
+
+fn read_u64le(data: &[u8], offset: usize) -> Result<u64> {
+    let bytes: [u8; 8] = data
+        .get(offset..offset + 8)
+        .ok_or(FlpError::BadConfig)?
+        .try_into()
+        .map_err(|_| FlpError::BadConfig)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 // ---------------------------------------------------------------- merkle
@@ -2692,15 +2627,75 @@ pub enum FlpError {
     RoundExhausted,
     #[msg("Invalid merkle proof")]
     BadProof,
-    #[msg("Liquidity vault below the 20 SOL top-up floor")]
-    BelowTopupThreshold,
-    #[msg("FAIR add-to-pool cap (500M) reached — remaining slice goes to burn")]
-    CapReached,
-    #[msg("tax_dest must be 0 (creator) or 1 (FAIR liquidity vault)")]
+    #[msg("Liquidity buffer is below threshold plus requested top-up")]
+    BelowLiqTopupThreshold,
+    #[msg("tax_dest must be 0 (creator), 1 (FAIR liquidity), or 2 (program FeeRoute)")]
     BadTaxDest,
     #[msg("Rejected config parameters (default pubkey or non-canonical AMM)")]
     BadConfig,
     #[msg("Swap output below the caller's minimum")]
     SlippageExceeded,
     Unauthorized,
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn dbc_quote_reserve_offset_matches_pool_state() {
+        assert_eq!(8 + 64 + 5 * 32 + 8, DBC_POOL_QUOTE_RESERVE_OFFSET);
+        assert_eq!(72, DBC_POOL_CONFIG_OFFSET);
+        assert_eq!(104, DBC_POOL_CREATOR_OFFSET);
+        assert_eq!(136, DBC_POOL_BASE_MINT_OFFSET);
+    }
+
+    #[test]
+    fn dbc_pda_matches_locked_typescript_sdk_vector() {
+        let mint: Pubkey = "GNoQQpRDRstoAtRehm5FTCpoKpyEZoFGP4o11VXRxAon".parse().unwrap();
+        let config: Pubkey = "3kE7DApuLZs6yR6L3aHjQRwNuJ3YYnoNNLznyJXE29GK".parse().unwrap();
+        let (first, second) = if WSOL_MINT.as_ref() > mint.as_ref() {
+            (WSOL_MINT, mint)
+        } else {
+            (mint, WSOL_MINT)
+        };
+        let (derived, _) = Pubkey::find_program_address(
+            &[b"pool", config.as_ref(), first.as_ref(), second.as_ref()],
+            &DBC_PROGRAM,
+        );
+        assert_eq!("8PtGTr6BCkBrWVMafDcygLF8SbYd2SqqszkpCQqVZBqV", derived.to_string());
+    }
+
+    #[test]
+    fn damm_pda_matches_locked_typescript_sdk_vector() {
+        let mint: Pubkey = "GNoQQpRDRstoAtRehm5FTCpoKpyEZoFGP4o11VXRxAon".parse().unwrap();
+        let config: Pubkey = "A8gMrEPJkacWkcb3DGwtJwTe16HktSEfvwtuDh2MCtck".parse().unwrap();
+        let cp_amm: Pubkey = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG".parse().unwrap();
+        let (first, second) = if mint.as_ref() > WSOL_MINT.as_ref() {
+            (mint, WSOL_MINT)
+        } else {
+            (WSOL_MINT, mint)
+        };
+        let (derived, _) = Pubkey::find_program_address(
+            &[b"pool", config.as_ref(), first.as_ref(), second.as_ref()],
+            &cp_amm,
+        );
+        assert_eq!("HRbh95gjvMrWscJbgtv7n9L1n2QSE1BupDBTAXu8k6NC", derived.to_string());
+    }
+
+    #[test]
+    fn damm_only_b_offset_matches_pool_state() {
+        let after_mints_and_vaults = DAMM_POOL_TOKEN_A_MINT_OFFSET + 5 * 32;
+        let collect_fee_mode = after_mints_and_vaults
+            + 32       // padding_0
+            + 16       // liquidity
+            + 16       // padding_1
+            + 3 * 8    // protocol_a_fee, protocol_b_fee, dead_liquidity_fee_checkpoint
+            + 8        // padding_2
+            + 3 * 16   // sqrt_min_price, sqrt_max_price, sqrt_price
+            + 8        // activation_point
+            + 4;       // activation_type, pool_status, token_a_flag, token_b_flag
+        assert_eq!(484, collect_fee_mode);
+        assert_eq!(DAMM_POOL_COLLECT_FEE_MODE_OFFSET, collect_fee_mode);
+    }
 }

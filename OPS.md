@@ -1,6 +1,8 @@
 # 上线运维手册（发币 / 迁移 / 费用领取）
 
-本文件是"发币当天必须逐条打勾"的操作清单，不是设计说明。
+本文件保留历史 Devnet 操作记录。**2026-12-01 安全修复后的当前口径以 README.md、IMMUTABILITY.md 和本轮修复验收报告为准**；下文涉及累计加池计数、5 亿上限、sweep、旧初始化参数或旧 Config 偏移的历史命令不得直接照抄执行。
+
+当前加池无累计上限、无 sweep；初始化同时创建 DividendAuth 并锁定唯一子币 DBC 模板。任何交易脚本执行前必须先匹配新 IDL。
 
 > **2026-11-27 起最终口径（覆盖下文所有"转账税"条目）**
 > 0.5% 已从 Token-2022 **转账税**改为 **交易端费用**（DBC 曲线费 + 迁移后 DAMM 池费，全 SOL 结算）。
@@ -11,8 +13,8 @@
 
 - [ ] `flp_treasury.so` 用原 `flp_treasury-keypair.json` 部署，`solana program show --url <集群>` 的 Program ID 与 PDA 派生一致：
       `config = PDA([b"config"])`、`token_config = PDA([b"token_cfg", mint])`、`stats`、`dividend_vault`、`ops_vault`、`liq_vault`、`sol_buffer`、`buyback_buffer` 全部用同一个 Program ID 派生。新账本重新部署会让地址全变，对外公布过的地址必须重新核对。
-- [ ] 升级权在发射交易内一并置空，链上显示 `Upgrade Authority: none`。
-- [ ] 诚实自检：仓库内 `grep -rn "pub fn set_" programs/flp-treasury/src/lib.rs` 只应出现 `set_fair_curve` / `set_token_curve` / `set_token_pool` 三条一次性 pin 指令（都只允许写一次）。
+- [ ] 构建复现、Solscan 源码验证、初始化账户核验和恶意输入回归全部完成后，再由发布负责人决定是否 `set-upgrade-authority --final`；不得在未验收的发射交易中提前烧掉修复能力。
+- [ ] 权限清单以当前 25 条指令和 IMMUTABILITY.md 为准：除三个一次性 pool/curve setter 外，还存在两个阈值、税权路由、运营/keeper 地址与分红签名权轮换，不得再宣称“只有三个 setter”。
 - [ ] IDL 指令数应为 **19**：`grep -c '"name"' target/idl/flp_treasury.json` 仅作参考，以 `node -e` 统计 `idl.instructions.length === 19` 为准。
 
 ## 0.1 升级权移交（T12）：主网部署后第一步，不完成就等于费权归零

@@ -63,8 +63,6 @@ async function rpcPoll(conn, builder, payer, signers = []) {
   return confirmSig(conn, await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 5 }));
 }
 export const TOL_BPS = 300n;             // 3% slippage on the swapped half
-// On-chain hard cap of cumulative FAIR added to pools (config.fair_added_to_pools).
-export const FAIR_ADD_CAP = 500_000_000n * 1_000_000n;
 
 /** How much of `sol_buffer` this call may spend, or null if it is not worth it yet. */
 export function planSolAmount(bufferLamports) {
@@ -201,37 +199,4 @@ export async function submitAddLiquidity({ conn, flp, amm, cpAmmPkg, payer, conf
     })
     .signers([nft]);
   return rpcPoll(conn, b, payer, [nft]);
-}
-
-/**
- * B2: once the 500M FAIR add-to-pool cap is reached, `auto_add_liquidity` reverts
- * (CapReached). The bucket's leftover SOL / FAIR must still have an exit, so the keeper
- * calls `sweep_liquidity`: SOL → dividend_vault, FAIR → ops wallet ATA. Distributor-gated.
- */
-export async function submitSweep({ conn, flp, payer, config, fairMint, opsDest }) {
-  const liqVault = PublicKey.findProgramAddressSync([Buffer.from('liq_vault')], flp.programId)[0];
-  const opsAta = getAssociatedTokenAddressSync(fairMint, opsDest, true, TOKEN_2022_PROGRAM_ID);
-  if (!(await conn.getAccountInfo(opsAta))) {
-    const { createAssociatedTokenAccountIdempotentInstruction } = await import('@solana/spl-token');
-    const tx = new Transaction().add(
-      createAssociatedTokenAccountIdempotentInstruction(payer.publicKey, opsAta, opsDest, fairMint, TOKEN_2022_PROGRAM_ID)
-    );
-    await conn.sendTransaction(tx, [payer]);
-  }
-  const b2 = flp.methods
-    .sweepLiquidity()
-    .accounts({
-      payer: payer.publicKey,
-      distributor: payer.publicKey,
-      config,
-      fairMint,
-      liqVault,
-      liqPairAta: getAssociatedTokenAddressSync(fairMint, liqVault, true, TOKEN_2022_PROGRAM_ID),
-      pairAta: getAssociatedTokenAddressSync(fairMint, config, true, TOKEN_2022_PROGRAM_ID),
-      dividendVault: PublicKey.findProgramAddressSync([Buffer.from('dividend_vault')], flp.programId)[0],
-      opsDest,
-      opsAta,
-      fairTokenProgram: TOKEN_2022_PROGRAM_ID,
-    });
-  return rpcPoll(conn, b2, payer);
 }

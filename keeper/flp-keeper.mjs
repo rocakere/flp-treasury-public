@@ -31,7 +31,7 @@ import {
 } from '@solana/spl-token';
 import { DynamicBondingCurveClient } from '@meteora-ag/dynamic-bonding-curve-sdk';
 import cpAmmPkg from '@meteora-ag/cp-amm-sdk';
-import { planSolAmount, quoteAddLiquidity, submitAddLiquidity, submitSweep, FAIR_ADD_CAP, confirmSig } from './add-liquidity.mjs';
+import { planSolAmount, quoteAddLiquidity, submitAddLiquidity, confirmSig } from './add-liquidity.mjs';
 import { ProxyAgent, setGlobalDispatcher } from 'undici';
 
 // Proxied runners (devnet via local proxy) block websocket subscriptions, so anchor's
@@ -87,6 +87,7 @@ const save = () => fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 let lastClaim = 0;
 let lastTokenClaim = 0;
+let lastRecord = 0;
 let fails = 0;
 
 const idl = JSON.parse(fs.readFileSync(FLP_IDL, 'utf8'));
@@ -160,6 +161,35 @@ const isSoftError = (e) => {
   const text = `${e?.message ?? ''} ${(e?.logs ?? []).join(' ')}`;
   return /NothingToSplit|Nothing to split|InsufficientLiquidity|SlippageExceeded|6033|6011|0x1791/i.test(text);
 };
+
+async function doRecordLaunches() {
+  const tcs = await flp.account.tokenConfig.all();
+  const pending = [];
+  for (const { publicKey: tokenConfig, account: tc } of tcs) {
+    if (!tc.dbcPool || tc.dbcPool.toBase58() === DEFAULT) continue;
+    const launchReceipt = PublicKey.findProgramAddressSync(
+      [Buffer.from('launch_receipt'), tc.mint.toBuffer()], flpId,
+    )[0];
+    pending.push({ tokenConfig, tc, launchReceipt });
+  }
+  if (!pending.length) return;
+  const receipts = await conn.getMultipleAccountsInfo(pending.map((p) => p.launchReceipt), 'confirmed');
+  for (let i = 0; i < pending.length; i++) {
+    if (receipts[i]) continue;
+    const { tokenConfig, tc, launchReceipt } = pending[i];
+    try {
+      const sig = await flp.methods.recordLaunch().accounts({
+        config: pda('config'), stats: pda('stats'), tokenConfig,
+        launchReceipt, mint: tc.mint, dbcPool: tc.dbcPool,
+        authority: payer.publicKey, systemProgram: SystemProgram.programId,
+      }).rpc();
+      log('LAUNCH RECORDED', tc.mint.toBase58(), sig);
+    } catch (e) {
+      // 并发 keeper / 手工补登记造成 receipt 已存在时，下轮对账自然跳过。
+      log('record launch skipped', tc.mint.toBase58(), e.message?.slice(0, 120));
+    }
+  }
+}
 
 /**
  * Child-token pools. Every launched token has its own `token_config` PDA and its own
@@ -369,17 +399,6 @@ async function doBurn() {
  */
 async function doAddLiquidity() {
   const cfg = await flp.account.config.fetch(pda('config'));
-  // B2: at the 500M cap auto_add_liquidity reverts; sweep the bucket instead so the
-  // leftover SOL / FAIR still reach dividends / ops rather than sitting locked.
-  if (BigInt(cfg.fairAddedToPools.toString()) >= FAIR_ADD_CAP) {
-    try {
-      const sig = await submitSweep({ conn, flp, payer, config: pda('config'), fairMint: cfg.fairMint, opsDest: cfg.opsDest });
-      log('LIQ CAP REACHED → SWEEPED', sig);
-    } catch (e) {
-      log('sweep failed', e.message?.slice(0, 140));
-    }
-    return;
-  }
   const bufBal = await conn.getBalance(pda('sol_buffer'));
   const solAmount = planSolAmount(bufBal);
   if (!solAmount) {
@@ -442,11 +461,15 @@ async function doClaimDevVested() {
     const beneficiaryAta = await ensureAta(cfg.devBeneficiary, cfg.fairMint, TOKEN_2022_PROGRAM_ID);
     const sig = await flp.methods.claimDevVested().accounts({
       config: pda('config'),
+      payer: payer.publicKey,
       fairMint: cfg.fairMint,
       devVault,
       devAta,
+      devBeneficiary: cfg.devBeneficiary,
       beneficiaryAta,
       tokenProgram: TOKEN_2022_PROGRAM_ID,
+      associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+      systemProgram: SystemProgram.programId,
     }).rpc();
     log('DEV VESTED CLAIMED', sig, '| raw', claimable.toString());
   } catch (e) {
@@ -572,6 +595,10 @@ async function tick() {
   }
 
   if (!state.dammPool || !state.fairMint) return;
+  if (Date.now() - lastRecord >= 60_000) {
+    lastRecord = Date.now();
+    await doRecordLaunches();
+  }
   if (Date.now() - lastClaim >= CLAIM_MS) {
     lastClaim = Date.now();
     await doClaim();
