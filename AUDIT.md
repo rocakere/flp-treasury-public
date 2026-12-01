@@ -108,4 +108,12 @@ grep -c "    pub fn " programs/flp-treasury/src/lib.rs      # expect 27
 grep -n "require_keys_eq!(" programs/flp-treasury/src/lib.rs # every set_* is signature-gated
 ```
 
+## 7. Out-of-band anchor & frontend guard
+
+Permanent manifest on Arweave (immutable, undeletable): <https://arweave.net/CsaxNDReYrAEVsnwHvv8yh1LV7BR5XNj3XE1RMNf6q3W>
+(mirror: `https://gateway.irys.xyz/CsaxNDReYrAEVsnwHvv8yh1LV7BR5XNj3XE1RMNf6q3W`, sha256 `35360900a58a9b3dd76a3fd05071bbd34a084fb8d656dbf8d0498b9438e9c2f9`).
+It pins program ID, mother mint, config/stats PDAs, build hash, source commit and verify PDA for devnet; the mainnet manifest is republished at launch with `scripts/publish-manifest-arweave.mjs` in the site repo. Before signing, users compare the program ID in their wallet popup against this manifest — it stays trustworthy even if the website or DNS is compromised.
+
+Frontend code-layer guard (site repo `lib/chain-guard.ts`): on every load the page derives config/stats PDAs from `PROGRAM_ID` via `findProgramAddressSync`, compares them with the configured values and reads the on-chain account owner; any mismatch raises a site-wide red banner and disables all signing entry points (launch / trade / dividend claim). Single-address env tampering self-exposes; wholesale `PROGRAM_ID` replacement is covered by the Arweave anchor above.
+
 Report security issues to @rocake118 on Telegram; paid by severity after confirmation.
