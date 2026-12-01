@@ -4,6 +4,17 @@
 
 当前加池无累计上限、无 sweep；初始化同时创建 DividendAuth 并锁定唯一子币 DBC 模板。任何交易脚本执行前必须先匹配新 IDL。
 
+> **2026-12-01 三号世界重置（当前 Devnet 锚点）**
+> Program `CcCALrx4pQTRBLAjssUXYrDV65qiyU7kZFLyJm7HGkdC`；config `B2odaJdu…`；母币 mint `4ynTn4fR…`；DAMM 池 `54S955EZ…`；DBC 池 `FE7P9kmG…`。
+> 源码 commit 公开仓 `90936ce` / 私有仓 `e9fd024`；Docker 可验证构建 hash `2e8464e9…` = 链上 hash ✅；verify PDA `1k1uxK5y…`（isVerified=true）。
+> 22/22 链上断言通过；25 条指令（非旧 19/27）。
+>
+> **⚠️ 主网 leftoverReceiver 硬警告**：Devnet 三号母币曲线复用了旧 DBC config `DX6h7GhU6MZDALX34PgoAmPCnZeiqctEPk51Ca243Sjv`，其 `leftoverReceiver` 仍指向**旧程序**的 dev_vault（`F6RKgHnG…`），导致 50M leftover 进了旧 vault 而非新 vault（`8q6gr9xa…`）。Devnet 可接受（vest 腿已在二号世界验过 + anchor tests 覆盖），但**主网必须新建 DBC config 并把 `leftoverReceiver` 设为主网 dev_vault PDA**，否则 leftover 成孤儿、团队 vest 不可领。
+>
+> **⚠️ 主网 DAMM_MIGRATION_CONFIG**：合约硬编码 `A8gMrEPJkacWkcb3DGwtJwTe16HktSEfvwtuDh2MCtck` 是 devnet 值（index 20006 空壳，protocol_fee=0、activation_type=0），主网构建须换为官方 config（首选 index 72 `5ZgUWM42XD3ioV46N7aBJbuWHbotsw8eM1PFgnvkTtPQ`，见 §3.2）。
+>
+> **Keeper 交接**：`keeper.env` 的 `PROGRAM_ID` 须改为 `CcCALrx4pQTRBLAjssUXYrDV65qiyU7kZFLyJm7HGkdC`，改后 `sudo systemctl restart flp-keeper`（或对应运维方式）。Keeper 代码已适配 25 条指令 + record_launch + OnlyB。
+
 > **2026-11-27 起最终口径（覆盖下文所有"转账税"条目）**
 > 0.5% 已从 Token-2022 **转账税**改为 **交易端费用**（DBC 曲线费 + 迁移后 DAMM 池费，全 SOL 结算）。
 > mint 不再带 `TransferFeeConfig`；`settle_token_tax` / `harvest` / `split_fees` 三条指令已删除。
@@ -15,7 +26,7 @@
       `config = PDA([b"config"])`、`token_config = PDA([b"token_cfg", mint])`、`stats`、`dividend_vault`、`ops_vault`、`liq_vault`、`sol_buffer`、`buyback_buffer` 全部用同一个 Program ID 派生。新账本重新部署会让地址全变，对外公布过的地址必须重新核对。
 - [ ] 构建复现、Solscan 源码验证、初始化账户核验和恶意输入回归全部完成后，再由发布负责人决定是否 `set-upgrade-authority --final`；不得在未验收的发射交易中提前烧掉修复能力。
 - [ ] 权限清单以当前 25 条指令和 IMMUTABILITY.md 为准：除三个一次性 pool/curve setter 外，还存在两个阈值、税权路由、运营/keeper 地址与分红签名权轮换，不得再宣称“只有三个 setter”。
-- [ ] IDL 指令数应为 **19**：`grep -c '"name"' target/idl/flp_treasury.json` 仅作参考，以 `node -e` 统计 `idl.instructions.length === 19` 为准。
+- [ ] IDL 指令数应为 **25**：`grep -c '"name"' target/idl/flp_treasury.json` 仅作参考，以 `node -e` 统计 `idl.instructions.length === 25` 为准。
 
 ## 0.1 升级权移交（T12）：主网部署后第一步，不完成就等于费权归零
 
