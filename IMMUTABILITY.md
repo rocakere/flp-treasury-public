@@ -136,7 +136,7 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 
 ## 五、仅有的签名门槛与可变面
 
-**`distributor`**：`record_launch`、`post_dividend_root`、`set_token_pool`、`set_fair_curve`、`set_token_curve`、`set_liq_topup_threshold`、`set_dividend_threshold`，以及 kind 1 的 `set_treasury`（轮换 distributor 自身）。它**不能**改比例、不能改金库地址（只能换成"自己签名指定的新地址"）、不能增发、不能提走金库。
+**`distributor`**：`record_launch`、`post_dividend_root`、`init_dividend_auth`（一次性写入分红签名权）、`auto_add_liquidity`、`sweep_liquidity`（加池到顶后的清算）、`set_token_pool`、`set_fair_curve`、`set_token_curve`、`set_liq_topup_threshold`、`set_dividend_threshold`，以及 kind 1 的 `set_treasury`（轮换 distributor 自身）。它**不能**改比例、不能改金库地址（只能换成"自己签名指定的新地址"）、不能增发、不能提走金库。
 
 **现任持有者轮换（三个地址）**：
 
@@ -148,7 +148,7 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 
 **两个触发阈值**（分红轮门槛、加池门槛）：`distributor` 可调，代码只要求 `> 0`，当前均为 20 SOL。这是运营弹性：分红轮的时间表可被推迟，但比例、金库去向与 5 亿加池上限不受影响。
 
-**每币一次性 pin**（`set_token_fee_route` 由该币 creator 调用一次；曲线/池 pin 由 distributor 调用一次）：二次调用直接失败。
+**每币一次性 pin**（`set_token_fee_route` 由该币 creator 调用一次；曲线/池 pin 由 distributor 调用一次）：二次调用直接失败。曲线与迁移池另有两条**无签名孪生** `bind_token_curve` / `bind_token_pool`，供不持有 distributor 钥匙的发射者使用——它们必须先从 DBC／DAMM 账户数据里重新推导（owner 是 DBC 程序、config 匹配、base mint 是本币、creator 是本币 `token_config` PDA），核对通过后才写同一次性槽位，写不了任何别的字段。
 
 另有一次性门槛：`initialize_config` 的 payer 必须等于编译期常量 `CONFIG_INIT_AUTHORITY`。这道锁只存在一次（config 只能建一次），作用是不让任何人抢在部署者之前把 config 初始化成自己的地址。**主网构建必须把这个常量换成 Ledger 部署者地址**，本地/测试构建用的是 `JAw2pu…`（`dev-amm` 场景）。
 
