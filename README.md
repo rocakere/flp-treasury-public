@@ -1,6 +1,6 @@
 # FairLaunch Protocol (FAIR) · flp-treasury
 
-Solana 公平发射协议的链上钱库程序（Anchor）。官网：<https://fairbackers.com> · 白皮书：<https://fairbackers.com/whitepaper>
+Solana 公平发射协议的链上钱库程序（Anchor）。官网：<https://fairbackers.com> · 白皮书：<https://fairbackers.com/whitepaper> · 官方 X（Twitter）：[@fairbackers](https://x.com/fairbackers)
 
 收税 → 拆桶（40 销毁 / 30 分红 / 20 加池 / 10 运营）→ 分红 merkle 申领 → 买入销毁 → 加池并永久锁 LP。
 **比例、上限、释放曲线是编译期常量；可变面只有两个触发阈值与三个收款地址，且都必须现任持有者签名（见 `IMMUTABILITY.md` 第五节）。无暂停、无迁移、无增发 / 冻结 / 白名单；主网上线后升级权烧 None。**

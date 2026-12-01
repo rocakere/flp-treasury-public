@@ -56,14 +56,20 @@ const MAX_FAIL = Number(process.env.MAX_FAIL || 20);
 // command. Set FLP_AUTO_ADD_LIQ=0 to put it back into plan-only mode.
 const AUTO_ADD_LIQ = Number(process.env.FLP_AUTO_ADD_LIQ ?? 1);
 const ADD_LIQ_MS = Number(process.env.ADD_LIQ_MS || 3_600_000);
-// Income-side auto loops (decision 10A): curve claims + split + burn. Out-side
-// (dividend root / withdraw_ops) stays manual by design.
+// Income-side auto loops (decision 10A): curve claims + split + burn. Out-side:
+// withdraw_ops + claim_dev_vested are now auto legs too (both permissionless, dest
+// pinned on-chain). Only the dividend root stays manual (Ledger signature by design).
 const DBC = new PublicKey(process.env.DBC_PROGRAM || 'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN');
 const DBC_AUTH = new PublicKey('FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM');
 const CURVE_CLAIM_MS = Number(process.env.CURVE_CLAIM_MS || 600_000);
 const SPLIT_MS = Number(process.env.SPLIT_MS || 600_000);
 const BURN_MS = Number(process.env.BURN_MS || 900_000);
 const BURN_SOL = Number(process.env.BURN_SOL || 0.02);
+// Out-side auto legs: dev 5% vesting releases monthly, so a daily check is plenty;
+// ops vault is pushed to config.ops_dest hourly. Both skip cheaply when empty.
+const VEST_CLAIM_MS = Number(process.env.VEST_CLAIM_MS || 86_400_000);
+const OPS_WITHDRAW_MS = Number(process.env.OPS_WITHDRAW_MS || 3_600_000);
+const RENT_MIN = 890_880; // matches RENT_MIN_LAMPORTS in lib.rs
 
 const conn = new Connection(RPC, 'confirmed');
 const payer = Keypair.fromSecretKey(Uint8Array.from(KEY));
@@ -241,6 +247,8 @@ let lastLiq = 0;
 let lastCurve = 0;
 let lastSplit = 0;
 let lastBurn = 0;
+let lastVest = 0;
+let lastOps = 0;
 const dbcEvent = PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], DBC)[0];
 const cpEvent = PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], CP_AMM)[0];
 const DEFAULT = '11111111111111111111111111111111';
@@ -409,6 +417,67 @@ async function doAddLiquidity() {
   }
 }
 
+/**
+ * Dev 5% vesting release (claim_dev_vested). Permissionless; tokens can only land in
+ * config.dev_beneficiary (ATA constraint on-chain). Pre-computes the claimable amount
+ * client-side so we never send a tx before day 210 / between monthly unlocks.
+ * If the beneficiary ATA is missing the keeper creates it here (payer funds ~0.002 SOL
+ * rent once) — same ensureAta helper the curve legs use; the runbook's manual pre-create
+ * stays valid as a belt-and-braces alternative.
+ */
+async function doClaimDevVested() {
+  try {
+    const cfg = await flp.account.config.fetch(pda('config'));
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const start = BigInt(cfg.devVestStart.toString());
+    const elapsed = now > start ? now - start : 0n;
+    const cliff = 180n * 86400n, period = 30n * 86400n, releases = 10n;
+    const periods = elapsed < cliff ? 0n : ((elapsed - cliff) / period > releases ? releases : (elapsed - cliff) / period);
+    const vested = (BigInt(cfg.devVestTotal.toString()) * periods) / releases;
+    const claimable = vested - BigInt(cfg.devVestClaimed.toString());
+    if (claimable <= 0n) { log(`vest: periods ${periods}/10, nothing claimable, skip`); return; }
+    const devVault = pda('dev_vault');
+    const devAta = getAssociatedTokenAddressSync(cfg.fairMint, devVault, true, TOKEN_2022_PROGRAM_ID);
+    if (!(await conn.getAccountInfo(devAta))) { log('vest: dev_ata missing (leftover not withdrawn?), skip'); return; }
+    const beneficiaryAta = await ensureAta(cfg.devBeneficiary, cfg.fairMint, TOKEN_2022_PROGRAM_ID);
+    const sig = await flp.methods.claimDevVested().accounts({
+      config: pda('config'),
+      fairMint: cfg.fairMint,
+      devVault,
+      devAta,
+      beneficiaryAta,
+      tokenProgram: TOKEN_2022_PROGRAM_ID,
+    }).rpc();
+    log('DEV VESTED CLAIMED', sig, '| raw', claimable.toString());
+  } catch (e) {
+    if (isSoftError(e)) { log('vest: soft skip'); return; }
+    log('vest claim failed', e.message?.slice(0, 140));
+  }
+}
+
+/**
+ * Push the ops bucket to its pinned destination (withdraw_ops). Permissionless, no
+ * signer but the fee payer; on-chain keeps the 890_880-lamport rent floor and pins the
+ * destination to config.ops_dest (mainnet: the Squads 2/3 vault). Direct lamport
+ * rebalance inside the program, so a data-carrying multisig vault receives fine.
+ */
+async function doWithdrawOps() {
+  try {
+    const bal = await conn.getBalance(pda('ops_vault'));
+    if (bal <= RENT_MIN) { log('ops: vault at rent floor, skip'); return; }
+    const cfg = await flp.account.config.fetch(pda('config'));
+    const sig = await flp.methods.withdrawOps().accounts({
+      config: pda('config'),
+      opsVault: pda('ops_vault'),
+      opsDest: cfg.opsDest,
+    }).rpc();
+    log('OPS WITHDRAWN', sig, '| lamports', bal - RENT_MIN, '→', cfg.opsDest.toBase58());
+  } catch (e) {
+    if (isSoftError(e)) return;
+    log('ops withdraw failed', e.message?.slice(0, 140));
+  }
+}
+
 async function doClaim() {
   const dammPool = new PublicKey(state.dammPool);
   const fairMint = new PublicKey(state.fairMint);
@@ -527,6 +596,14 @@ async function tick() {
   if (Date.now() - lastBurn >= BURN_MS) {
     lastBurn = Date.now();
     await doBurn();
+  }
+  if (Date.now() - lastVest >= VEST_CLAIM_MS) {
+    lastVest = Date.now();
+    await doClaimDevVested();
+  }
+  if (Date.now() - lastOps >= OPS_WITHDRAW_MS) {
+    lastOps = Date.now();
+    await doWithdrawOps();
   }
 }
 
