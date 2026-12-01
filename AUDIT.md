@@ -70,12 +70,12 @@ PROXY=http://127.0.0.1:20848 RPC=https://devnet.helius-rpc.com/?api-key=... node
 ## 4. Known limitations (disclosed)
 
 1. **No third-party audit.** Internal review is not a substitute.
-2. **`distributor` and the ops receiving address are single-signer on Devnet.** All three (`distributor` / `ops_dest` / `dividend_auth`) can be rotated to a multisig or cold wallet by the current holder signing, and will be before mainnet. They cannot change ratios or withdraw vaults.
+2. **The operations address is a multisig; `distributor` is the keeper hot key.** `ops_dest` is held by a 2-of-3 multisig (Squads v4): spending needs 2 of the 3 signers, while anyone may push the `ops_vault` balance to it — the destination is pinned in `config` and cannot be redirected by the caller. `distributor` must stay a single-signer keeper hot key (auto liquidity top-up and post-cap cleanup need it to sign live), so a multisig there would stall automation; its risk surface is item 7. `dividend_auth` is an independent signing authority and can be a cold wallet or multisig. All three rotate only by the current holder signing. They cannot change ratios or withdraw vaults. On Devnet all three are still test hot keys; mainnet writes them per the above.
 3. **Dividends are claim-based, not auto-pushed.** Splitting, buyback-burn and liquidity top-up are permissionless and automatic; dividend payout needs the holder to submit a proof. Small holders may find claiming unprofitable because of rent — deliberate trade-off, no minimum share enforced.
 4. **Thin liquidity around launch and migration.** Large sells move price hard. Common to any new pool, not a contract defect.
 5. **Opening MEV.** Jito bundles reduce sandwich risk at pool creation and migration; they cannot protect the first seconds of trading.
 6. **Anonymous team.** Telegram + public handle only, no legal entity to pursue.
-7. **Two thresholds are adjustable.** Dividend and top-up thresholds are set by `distributor` (currently 20 SOL; code requires only `> 0`), so the dividend-round timetable can be delayed. Ratios, destinations and caps are unaffected. The distributor moves to a multisig before mainnet, then the thresholds are fixed.
+7. **Two thresholds are adjustable.** Dividend and top-up thresholds are set by `distributor` (currently 20 SOL; code requires only `> 0`), so the dividend-round timetable can be delayed. Ratios, destinations and caps are unaffected. Because `distributor` is the keeper hot key signing live, this is the hot-key risk surface: a leaked key could only move these two thresholds, never the ratios or the vaults.
 
 ## 5. Verifiable build (Devnet, green)
 

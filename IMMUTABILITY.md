@@ -142,7 +142,7 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 
 | 指令 | 谁签 | 改什么 |
 |---|---|---|
-| `set_treasury(0, dest)` | 当前 `ops_dest` | 运营收款地址 → 可换多签/冷钱包 |
+| `set_treasury(0, dest)` | 当前 `ops_dest` | 运营收款地址（已定为 2/3 多签，支出须 2 人签名） |
 | `set_treasury(1, dest)` | 当前 `distributor` | 记账员地址 |
 | `set_dividend_auth(new)` | 当前 `dividend_auth.authority` | 分红签名者（与 keeper 热钥解耦） |
 
@@ -152,7 +152,7 @@ solana program dump <PROGRAM_ID> dump.so && sha256sum dump.so   # 与官方公�
 
 另有一次性门槛：`initialize_config` 的 payer 必须等于编译期常量 `CONFIG_INIT_AUTHORITY`。这道锁只存在一次（config 只能建一次），作用是不让任何人抢在部署者之前把 config 初始化成自己的地址。**主网构建必须把这个常量换成 Ledger 部署者地址**，本地/测试构建用的是 `JAw2pu…`（`dev-amm` 场景）。
 
-`distributor` 在 `initialize_config` 时一次性写入，可经 `set_treasury(1, …)` 由现任者轮换。因此它的私钥管理方式是上线前必须定稿的一件事（单签 / 多签），详见项目决策记录。
+`distributor` 在 `initialize_config` 时一次性写入，可经 `set_treasury(1, …)` 由现任者轮换。它必须保持为 keeper 的单签热钥：`auto_add_liquidity` 与到顶清算 `sweep_liquidity` 都以 `address = config.distributor` 要求它实时签名，换成多签会让自动化停摆。因此它的风险面就是「可调两个阈值」，改不了比例、提不走金库。运营收款地址 `ops_dest` 则定为 2/3 多签（Squads v4），支出须 2 人签名，`withdraw_ops` 无签名门槛、只把余额推到该地址。
 
 ---
 
