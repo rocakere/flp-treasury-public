@@ -17,6 +17,7 @@ import {
   Keypair,
   Transaction,
   SystemProgram,
+  SYSVAR_CLOCK_PUBKEY,
 } from '@solana/web3.js';
 import {
   createInitializeMintInstruction,
@@ -34,9 +35,11 @@ export const SOL = 1_000_000_000n;
 
 // Mainnet policy is 20 SOL floor / 20 SOL min top-up. Devnet runs on Devnet-sized money, so
 // both numbers can be overridden by env without touching the code that ships to mainnet.
+// The per-call cap is additionally enforced on-chain (LIQ_TOPUP_MAX_LAMPORTS = 20 SOL);
+// the client clamp below can never exceed it, so a stale env cannot build a doomed tx.
 const _floorSol = process.env.FLP_ADD_LIQ_FLOOR_SOL ? Number(process.env.FLP_ADD_LIQ_FLOOR_SOL) : 20;
 const _minSol = process.env.FLP_ADD_LIQ_MIN_SOL ? Number(process.env.FLP_ADD_LIQ_MIN_SOL) : 20;
-const _maxSol = process.env.FLP_ADD_LIQ_MAX_SOL ? Number(process.env.FLP_ADD_LIQ_MAX_SOL) : 200;
+const _maxSol = Math.min(process.env.FLP_ADD_LIQ_MAX_SOL ? Number(process.env.FLP_ADD_LIQ_MAX_SOL) : 20, 20);
 
 export const BUFFER_FLOOR = BigInt(Math.round(_floorSol * 1e9)); // never spend this
 export const LIQ_MIN = BigInt(Math.round(_minSol * 1e9));       // smallest worthwhile top-up
@@ -165,6 +168,13 @@ export async function submitAddLiquidity({ conn, flp, amm, cpAmmPkg, payer, conf
     .preInstructions([
       createAssociatedTokenAccountIdempotentInstruction(payer.publicKey, wsolAta, config, WSOL, TOKEN_PROGRAM_ID),
       createAssociatedTokenAccountIdempotentInstruction(payer.publicKey, pairAta, config, fairMint, TOKEN_2022_PROGRAM_ID),
+      createAssociatedTokenAccountIdempotentInstruction(
+        payer.publicKey,
+        getAssociatedTokenAddressSync(fairMint, PublicKey.findProgramAddressSync([Buffer.from('liq_vault')], flp.programId)[0], true, TOKEN_2022_PROGRAM_ID),
+        PublicKey.findProgramAddressSync([Buffer.from('liq_vault')], flp.programId)[0],
+        fairMint,
+        TOKEN_2022_PROGRAM_ID
+      ),
     ])
     .accounts({
       payer: payer.publicKey,
@@ -196,6 +206,8 @@ export async function submitAddLiquidity({ conn, flp, amm, cpAmmPkg, payer, conf
       nftTokenProgram: TOKEN_2022_PROGRAM_ID,
       associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
       systemProgram: SYSTEM,
+      liqGuard: PublicKey.findProgramAddressSync([Buffer.from('liq_guard')], flp.programId)[0],
+      clock: SYSVAR_CLOCK_PUBKEY,
     })
     .signers([nft]);
   return rpcPoll(conn, b, payer, [nft]);

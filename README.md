@@ -23,10 +23,10 @@ FAIR 母币与平台子币的链上财库、费用分账、分红、回购销毁
 | `claim_dividend` | claimant；Merkle proof + 每轮每地址一个 ClaimRecord |
 | `claim_pool_fee` | permissionless；领取母币 DAMM 池费，池与接收地址由 Config 固定 |
 | `claim_token_pool_fee` | permissionless；领取子币迁移后费用并按固定出口分账 |
-| `auto_add_liquidity` | distributor + payer；买入、配对、加池、永久锁定在同一笔交易中完成 |
-| `init_token_config` | creator + payer；登记 mint、creator 和 0/1/2 三选一税权出口 |
+| `auto_add_liquidity` | distributor + payer；买入、配对、加池、永久锁定在同一笔交易中完成；链上护栏：单次 ≤20 SOL、1500 slot 冷却、已实现滑点 ≤3% |
+| `init_token_config` | creator + payer；登记 mint、creator 和 0/1 二选一税权出口（第三出口由 `set_token_fee_route` 一次性绑定） |
 | `set_token_curve` | distributor；验证官方模板、DBC 地址推导、mint 与 pool creator 后一次性绑定 |
-| `set_token_pool` | distributor；验证规范 DAMM config、池 PDA、mint 对与 OnlyB 后一次性绑定 |
+| `set_token_pool` | distributor；验证规范 DAMM config、池 PDA、mint 对、OnlyB 与池 creator=DBC 迁移权威后一次性绑定 |
 | `bind_token_curve` | permissionless；与 setter 相同链上关系校验，供用户发币流程使用 |
 | `bind_token_pool` | permissionless；与 setter 相同 DAMM 校验 |
 | `set_fair_curve` | distributor；校验母币 mint、creator、DBC config/pool 后一次性绑定 |

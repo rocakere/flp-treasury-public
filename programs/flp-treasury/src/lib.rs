@@ -52,6 +52,13 @@ pub const BPS_LIQUIDITY: u64 = 2000;
 /// Of the 20% liquidity slice: half is sold for SOL into the vault, half stays as the
 /// token side of the next top-up.
 pub const LIQUIDITY_VAULT_SIDE: u64 = 5000; // 50% of the slice, in bps of the slice
+/// On-chain guard rails for `auto_add_liquidity`. The distributor is a hot key (D1=a), so
+/// the loss ceiling after a key leak must live in the program, not in the keeper script:
+/// a per-call SOL cap, a slot cooldown between top-ups, and a realised-slippage band
+/// measured against the pool's own constant-product reference (full-range positions).
+pub const LIQ_TOPUP_MAX_LAMPORTS: u64 = 20 * 1_000_000_000;
+pub const LIQ_TOPUP_COOLDOWN_SLOTS: u64 = 1500;
+pub const LIQ_MAX_SLIPPAGE_BPS: u64 = 300;
 
 /// DBC (Meteora Dynamic Bonding Curve) — the bonding-curve program every launched token
 /// trades on before migration. Fees on it are collected per swap, from the quote side only
@@ -277,7 +284,6 @@ pub mod flp_treasury {
     /// DBC pool, never supplied by the keeper, and the receipt PDA prevents double counting.
     pub fn record_launch(ctx: Context<RecordLaunch>) -> Result<()> {
         let pool_data = ctx.accounts.dbc_pool.try_borrow_data()?;
-        // PoolState: volatility_tracker(129), config/creator/base_mint/base_vault/
         // PoolState: volatility_tracker(64), then config/creator/base_mint/base_vault/
         // quote_vault (5*32), base_reserve(u64), quote_reserve(u64). Including the
         // 8-byte account discriminator: 8 + 64 + 5*32 + 8 = 240.
@@ -378,7 +384,6 @@ pub mod flp_treasury {
             .try_borrow_mut_lamports()? += amount;
 
         round_state.claimed = already;
-        ctx.accounts.claim_record.claimed = amount;
         let config = &mut ctx.accounts.config;
         config.total_dividends = config
             .total_dividends
@@ -617,6 +622,19 @@ pub mod flp_treasury {
         min_fair_out: u64,
     ) -> Result<()> {
         require!(liquidity_delta > 0 && sol_amount > 0, FlpError::NothingToSplit);
+        // D1(a) guard rails: the distributor hot key may fire this instruction, but the
+        // program itself caps the size, the rate and the realised slippage of every call.
+        require!(sol_amount <= LIQ_TOPUP_MAX_LAMPORTS, FlpError::TopupCapExceeded);
+        require!(min_fair_out > 0, FlpError::SlippageExceeded);
+        let slot = ctx.accounts.clock.slot;
+        if ctx.accounts.liq_guard.last_slot != 0 {
+            require!(
+                slot >= ctx.accounts.liq_guard.last_slot + LIQ_TOPUP_COOLDOWN_SLOTS,
+                FlpError::TopupCooldown
+            );
+        }
+        ctx.accounts.liq_guard.last_slot = slot;
+        ctx.accounts.liq_guard.bump = ctx.bumps.liq_guard;
         let required_buffer = ctx
             .accounts
             .config
@@ -746,6 +764,22 @@ pub mod flp_treasury {
             .checked_sub(fair_before_buy)
             .ok_or(FlpError::MathOverflow)?;
         require!(bought >= min_fair_out, FlpError::SlippageExceeded);
+        // Realised-slippage band against the pool's own constant-product reference
+        // (pre-swap vault reserves; every position in this pool is full-range). A leaked
+        // distributor key cannot sandwich the buy half beyond LIQ_MAX_SLIPPAGE_BPS even
+        // by passing min_fair_out = 1.
+        let fair_reserve = read_u64le(&ctx.accounts.token_a_vault.try_borrow_data()?, 64)?;
+        let sol_reserve = read_u64le(&ctx.accounts.token_b_vault.try_borrow_data()?, 64)?;
+        require!(fair_reserve > 0 && sol_reserve > 0, FlpError::SlippageExceeded);
+        let reference_out = (buy_part as u128)
+            .checked_mul(fair_reserve as u128)
+            .ok_or(FlpError::MathOverflow)?
+            / (sol_reserve as u128);
+        let floor_out = reference_out
+            .checked_mul((10_000 - LIQ_MAX_SLIPPAGE_BPS) as u128)
+            .ok_or(FlpError::MathOverflow)?
+            / 10_000u128;
+        require!((bought as u128) >= floor_out, FlpError::SlippageExceeded);
 
         // 1c. Check the FAIR side can cover the add, then wrap the pairing half.
         require!(
@@ -893,10 +927,12 @@ pub mod flp_treasury {
     }
 
     /// Register a launched token and permanently select where its 85% SOL fee leg goes:
-    /// 0 = creator wallet, 1 = FAIR liquidity vault, 2 = one-shot program-owned FeeRoute.
-    /// No transfer-tax fields remain: fees accrue only on DBC / DAMM quote-side swaps.
+    /// 0 = creator wallet, 1 = FAIR liquidity vault. Mainnet keeps the third (program
+    /// FeeRoute) exit closed: `set_token_fee_route` remains the only way to pin a custom
+    /// route, and it is distributor-gated. No transfer-tax fields remain: fees accrue
+    /// only on DBC / DAMM quote-side swaps.
     pub fn init_token_config(ctx: Context<InitTokenConfig>, tax_dest: u8) -> Result<()> {
-        require!(tax_dest <= 2, FlpError::BadTaxDest);
+        require!(tax_dest <= 1, FlpError::BadTaxDest);
         let c = &mut ctx.accounts.token_config;
         c.mint = ctx.accounts.mint.key();
         c.creator = ctx.accounts.creator.key();
@@ -1680,6 +1716,8 @@ pub const LIQ_VAULT_SEED: &[u8] = b"liq_vault";
 pub const DIVIDEND_AUTH_SEED: &[u8] = b"dividend_auth";
 /// System-owned SOL buffer, used to wrap SOL out of the program's own vaults.
 pub const SOL_BUFFER_SEED: &[u8] = b"sol_buffer";
+/// Rate-limit state for automated liquidity top-ups. Seeds ["liq_guard"].
+pub const LIQ_GUARD_SEED: &[u8] = b"liq_guard";
 /// Platform-wide launch counter, read by the site for "tokens launched".
 pub const STATS_SEED: &[u8] = b"stats";
 pub const LAUNCH_RECEIPT_SEED: &[u8] = b"launch_receipt";
@@ -1724,6 +1762,10 @@ const DBC_POOL_QUOTE_RESERVE_OFFSET: usize = 240;
 /// `POOL_TOKEN_A_MINT_OFFSET`; checked against the live pools the same way.
 const DAMM_POOL_TOKEN_A_MINT_OFFSET: usize = 168;
 const DAMM_POOL_COLLECT_FEE_MODE_OFFSET: usize = 484;
+/// `creator` pubkey of a CP-AMM pool. A pool produced by the DBC graduation migration is
+/// created by the DBC pool authority; a pool squat-initialized by anyone else carries that
+/// person's key here, so this field is the on-chain proof of "real migration pool".
+const DAMM_POOL_CREATOR_OFFSET: usize = 648;
 
 /// Read a `Pubkey` out of raw account data at a fixed offset, failing closed when the
 /// account is shorter than the field (an upgraded or impostor account must never bind).
@@ -1731,6 +1773,14 @@ fn pubkey_at(data: &[u8], offset: usize) -> Result<Pubkey> {
     let bytes = data.get(offset..offset + 32).ok_or(FlpError::BadConfig)?;
     let arr: [u8; 32] = bytes.try_into().map_err(|_| FlpError::BadConfig)?;
     Ok(Pubkey::new_from_array(arr))
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct LiqGuard {
+    /// Slot of the last accepted `auto_add_liquidity`; 0 = never fired.
+    pub last_slot: u64,
+    pub bump: u8,
 }
 
 #[account]
@@ -2481,6 +2531,15 @@ pub struct AutoAddLiquidity<'info> {
     pub nft_token_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+    #[account(
+        init_if_needed,
+        payer = payer,
+        space = 8 + LiqGuard::INIT_SPACE,
+        seeds = [LIQ_GUARD_SEED],
+        bump
+    )]
+    pub liq_guard: Account<'info, LiqGuard>,
+    pub clock: Sysvar<'info, Clock>,
 }
 
 // ---------------------------------------------------------------- validation helpers
@@ -2534,6 +2593,14 @@ fn validate_damm_pool(
     require_keys_eq!(pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFFSET)?, token_config.mint, FlpError::BadConfig);
     require_keys_eq!(pubkey_at(&data, DAMM_POOL_TOKEN_A_MINT_OFFSET + 32)?, WSOL_MINT, FlpError::BadConfig);
     require!(data[DAMM_POOL_COLLECT_FEE_MODE_OFFSET] == 1, FlpError::BadConfig); // OnlyB / WSOL
+    require!(data.len() >= DAMM_POOL_CREATOR_OFFSET + 32, FlpError::BadConfig);
+    // The canonical PDA alone is not enough: anyone can squat-initialize it before the
+    // graduation migration runs. Only the DBC migration authority may be the creator.
+    require_keys_eq!(
+        pubkey_at(&data, DAMM_POOL_CREATOR_OFFSET)?,
+        DBC_POOL_AUTHORITY,
+        FlpError::BadConfig
+    );
     Ok(())
 }
 
@@ -2629,12 +2696,16 @@ pub enum FlpError {
     BadProof,
     #[msg("Liquidity buffer is below threshold plus requested top-up")]
     BelowLiqTopupThreshold,
-    #[msg("tax_dest must be 0 (creator), 1 (FAIR liquidity), or 2 (program FeeRoute)")]
+    #[msg("tax_dest must be 0 (creator) or 1 (FAIR liquidity); the FeeRoute exit is set separately")]
     BadTaxDest,
     #[msg("Rejected config parameters (default pubkey or non-canonical AMM)")]
     BadConfig,
     #[msg("Swap output below the caller's minimum")]
     SlippageExceeded,
+    #[msg("Liquidity top-up exceeds the per-call SOL cap")]
+    TopupCapExceeded,
+    #[msg("Liquidity top-up fired inside the cooldown window")]
+    TopupCooldown,
     Unauthorized,
 }
 
@@ -2697,5 +2768,9 @@ mod layout_tests {
             + 4;       // activation_type, pool_status, token_a_flag, token_b_flag
         assert_eq!(484, collect_fee_mode);
         assert_eq!(DAMM_POOL_COLLECT_FEE_MODE_OFFSET, collect_fee_mode);
+        // creator sits after collect_fee_mode + pool_type + fee_version + padding3,
+        // fee_a/fee_b_per_liquidity (2*32), permanent_lock_liquidity (16), metrics (80).
+        assert_eq!(648, collect_fee_mode + 4 + 64 + 16 + 80);
+        assert_eq!(DAMM_POOL_CREATOR_OFFSET, collect_fee_mode + 4 + 64 + 16 + 80);
     }
 }

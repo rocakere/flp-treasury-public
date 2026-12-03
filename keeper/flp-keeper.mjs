@@ -39,7 +39,8 @@ import { ProxyAgent, setGlobalDispatcher } from 'undici';
 if (process.env.PROXY) setGlobalDispatcher(new ProxyAgent(process.env.PROXY));
 
 const anchor = anchorPkg.default ?? anchorPkg;
-const RPC = process.env.RPC || 'http://127.0.0.1:8998';
+const RPC = process.env.RPC || process.env.SOLANA_RPC_DEVNET || process.env.SOLANA_RPC || '';
+if (!RPC) throw new Error('missing env RPC / SOLANA_RPC_DEVNET');
 const POOL = new PublicKey(process.env.POOL || '');
 const KEY = JSON.parse(fs.readFileSync(process.env.PAYER_KEY || 'keys/admin.json', 'utf8'));
 const DAMM_CONFIG = new PublicKey(process.env.DAMM_CONFIG || 'A8gMrEPJkacWkcb3DGwtJwTe16HktSEfvwtuDh2MCtck');
@@ -405,7 +406,16 @@ async function doAddLiquidity() {
     log(`liq: buffer ${(bufBal / 1e9).toFixed(4)} SOL — below floor+min, skip`);
     return;
   }
-  const fairPool = new PublicKey(state.dammPool);
+  // H2：加池腿与 burn 腿同口径——每轮链上读 cfg.fairPool / cfg.fairMint，
+  // state 文件只作断言参照，不一致即拒发（防 state 陈旧把币卖进错池）。
+  const fairPool = cfg.fairPool;
+  const fairMint = cfg.fairMint;
+  if (state.dammPool && !fairPool.equals(new PublicKey(state.dammPool))) {
+    log('liq: state.dammPool 与链上 cfg.fairPool 不一致，拒发'); return;
+  }
+  if (state.fairMint && !fairMint.equals(new PublicKey(state.fairMint))) {
+    log('liq: state.fairMint 与链上 cfg.fairMint 不一致，拒发'); return;
+  }
   const plan = await quoteAddLiquidity({ conn, cpAmm: { client: amm, pkg: cpAmmPkg }, pool: fairPool, solAmount });
   log(
     `LIQ PLAN | sol ${Number(plan.solAmount) / 1e9} | delta ${plan.liquidityDelta} | ` +
@@ -424,7 +434,7 @@ async function doAddLiquidity() {
         cpAmmPkg,
         payer,
         config: pda('config'),
-        fairMint: new PublicKey(state.fairMint),
+        fairMint,
         fairPool,
         plan,
       });

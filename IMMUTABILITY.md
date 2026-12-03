@@ -5,7 +5,8 @@
 ## 不可由运营修改的经济规则
 
 - 母币税：销毁 40% / 分红 30% / 加池 20% / 运营 10%。
-- 子币税：85% 三选一出口 / FAIR 回购销毁 10% / FAIR 加池 5%。
+- 子币税：85% 发币时二选一（创作者钱包／FAIR 加池金库）＋发射后一次性第三出口（`set_token_fee_route`，creator 签名、不可逆）/ FAIR 回购销毁 10% / FAIR 加池 5%。
+- 加池链上护栏（编译期常量）：单次 ≤20 SOL、两次调用间隔 ≥1500 slot、已实现滑点 ≤3%（按池内储备常数积推算）；distributor 热钥泄露也无法突破。
 - 曲线 1.5%、迁移后 0.5%，仅交易侧收 SOL；不使用 Token-2022 TransferFeeConfig，普通转账免费。
 - 母币 dev 固定 5%，180 天 cliff 后分 10 期、每 30 天一期，第 480 天释放完；子币零预留。
 - 加池没有累计 FAIR 上限，没有 `fair_added_to_pools`，没有 `sweep_liquidity`。
@@ -16,7 +17,7 @@
 
 - `launch_dbc_config` 在 `initialize_config` 写入；子币 curve setter / binder 都要求等于它。
 - DBC pool 必须由官方 config、SOL/WSOL 与子币 mint 推导，owner 为 canonical DBC，base mint 与 pool creator 必须匹配。
-- DAMM pool 必须由规范 migration config 与排序后的 mint 对推导，owner 为 Config 固定的 CP-AMM，token A/B 必须完整匹配且 collect fee mode 为 OnlyB。
+- DAMM pool 必须由规范 migration config 与排序后的 mint 对推导，owner 为 Config 固定的 CP-AMM，token A/B 必须完整匹配、collect fee mode 为 OnlyB，且池 `creator` 字段必须等于 DBC 迁移权威（FhVo3…）——抢蹲同一 PDA 自建池会被拒。
 - 母币 curve 另校验 pool creator = Config PDA、base mint = FAIR。
 - 所有 curve / pool 绑定均只能写一次，之后不能重绑。
 - `record_launch` 金额从已绑定 DBC pool 的 quote reserve 读取，LaunchReceipt PDA 防止同 mint 重复计数。
@@ -29,7 +30,7 @@
 | distributor | 当前 distributor |  keeper 地址轮换；不影响金库所有权 |
 | ops_dest | 当前 ops_dest | 运营收款地址轮换；主网应为多签 |
 | dividend authority | 当前 dividend authority | 分红签名权轮换；主网应为硬钱包或多签 |
-| 子币 85% 外接路由 | creator，一次性 init | 只能首次设置；目标须含数据、非 executable、owner 非 system program，之后不可改 |
+| 子币 85% 外接路由 | creator，发射后一次性绑定 | 只能首次设置；目标须含数据、非 executable、owner 非 system program，之后不可改；绑定失败回落 tax_dest |
 
 `dev_beneficiary` 不在轮换范围内。`launch_dbc_config`、已绑定的 curve / pool、分账比例与 dev 释放曲线均没有 setter。
 
