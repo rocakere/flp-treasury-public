@@ -94,16 +94,35 @@ export async function quoteAddLiquidity({ conn, cpAmm, pool, solAmount }) {
     ? (BigInt(st.sqrtPrice.toString()) * (solReserve + buyPart)) / solReserve
     : BigInt(st.sqrtPrice.toString());
 
-  const delta = BigInt(
+  // The SDK treats amountB as NET of the add-liquidity fee; the on-chain pull is GROSS.
+  // The handler wraps exactly keepPart, so scale delta down until gross B <= keepPart,
+  // otherwise AddLiquidity reverts with token "insufficient funds" (devnet T2 实测).
+  // postSqrt is a fee-less constant-product estimate of the post-buy price; the real
+  // post-swap sqrtPrice deviates by the swap fee, so budget 3% below keepPart first
+  // (devnet 第7轮实测: 无裕量时 gross-B 仍超 wrap 额).
+  const budget = (keepPart * 97n) / 100n;
+  const deltaRaw = BigInt(
     cpAmm.pkg
       .getLiquidityDeltaFromAmountB(
-        new BN(keepPart.toString()),
+        new BN(budget.toString()),
         new BN(cpAmm.pkg.MIN_SQRT_PRICE.toString()),
         new BN(postSqrt.toString()),
         st.collectFeeMode
       )
       .toString()
   );
+  const grossB = BigInt(
+    cpAmm.pkg
+      .getAmountBFromLiquidityDelta(
+        new BN(cpAmm.pkg.MIN_SQRT_PRICE.toString()),
+        new BN(postSqrt.toString()),
+        new BN(deltaRaw.toString()),
+        1, // Rounding.Up
+        st.collectFeeMode
+      )
+      .toString()
+  );
+  const delta = grossB > keepPart ? (deltaRaw * keepPart) / grossB : deltaRaw;
   const needA = BigInt(
     cpAmm.pkg
       .getAmountAFromLiquidityDelta(
