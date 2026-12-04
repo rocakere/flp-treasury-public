@@ -396,7 +396,8 @@ pub mod flp_treasury {
         Ok(())
     }
 
-    /// PDA (holder of the position NFT) claims the pool's 0.25% share: WSOL is closed straight
+    /// PDA (holder of the position NFT) claims the pool's 0.4% LP share (0.5% pool fee,
+    /// Meteora keeps 20%): WSOL is closed straight
     /// into the liquidity vault, the token side joins the pair reserve for the next top-up.
     pub fn claim_pool_fee(ctx: Context<ClaimPoolFee>) -> Result<()> {
         let signer: &[&[u8]] = &[CONFIG_SEED, &[ctx.bumps.config]];
@@ -1409,6 +1410,52 @@ pub mod flp_treasury {
             ctx.accounts.buyback_buffer.lamports() >= amount_lamports,
             FlpError::InsufficientVault
         );
+        // B-1a: only the distributor (keeper) may spend the buyback buffer. A permissionless
+        // burn let anyone sandwich the protocol's own buyback with min_fair_out = 0.
+        require_keys_eq!(
+            ctx.accounts.payer.key(),
+            ctx.accounts.config.distributor,
+            FlpError::Unauthorized
+        );
+        // B-1b: on-chain slippage floor. Never trust a caller-supplied zero: derive the
+        // constant-product expectation from the pool vaults and require min_fair_out to sit
+        // within 500 bps of it. The keeper quotes the fee-adjusted SDK output with 300 bps
+        // slippage (~96.5% of this pre-fee estimate), so honest calls always clear the floor
+        // while a zero/minimal min_fair_out sandwich is rejected on-chain.
+        require!(min_fair_out > 0, FlpError::SlippageExceeded);
+        // Scope the data borrows so they are released before the swap CPI mutates the vaults.
+        let (vault_fair, vault_sol) = {
+            let fair_vault_data = ctx.accounts.token_a_vault.try_borrow_data()?;
+            let wsol_vault_data = ctx.accounts.token_b_vault.try_borrow_data()?;
+            require!(
+                fair_vault_data.len() >= 72 && wsol_vault_data.len() >= 72,
+                FlpError::BadConfig
+            );
+            // SPL and Token-2022 share the base layout: amount is the u64 at offset 64.
+            (
+                u64::from_le_bytes(
+                    fair_vault_data[64..72].try_into().map_err(|_| FlpError::BadConfig)?,
+                ),
+                u64::from_le_bytes(
+                    wsol_vault_data[64..72].try_into().map_err(|_| FlpError::BadConfig)?,
+                ),
+            )
+        };
+        let expected_out = (vault_fair as u128)
+            .checked_mul(amount_lamports as u128)
+            .ok_or(FlpError::MathOverflow)?
+            .checked_div(
+                (vault_sol as u128)
+                    .checked_add(amount_lamports as u128)
+                    .ok_or(FlpError::MathOverflow)?,
+            )
+            .ok_or(FlpError::MathOverflow)?;
+        let floor = expected_out
+            .checked_mul(9500)
+            .ok_or(FlpError::MathOverflow)?
+            .checked_div(10000)
+            .ok_or(FlpError::MathOverflow)?;
+        require!((min_fair_out as u128) >= floor, FlpError::SlippageExceeded);
 
         let signer: &[&[u8]] = &[CONFIG_SEED, &[ctx.bumps.config]];
 
